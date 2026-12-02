@@ -2,6 +2,35 @@
 
 <!-- version list -->
 
+## v0.42.2 (2026-12-02)
+
+### Chores
+
+- Remove Cursor usage monitoring
+  ([#372](https://github.com/worganisation/home-assistant-appdaemon/pull/372),
+  [`7be4830`](https://github.com/worganisation/home-assistant-appdaemon/commit/7be4830b9b1e0ae2003fcac342f05a95f2d65f00))
+
+- Sync shared configuration from github-config-files 0.14.6
+  ([#375](https://github.com/worganisation/home-assistant-appdaemon/pull/375),
+  [`070123c`](https://github.com/worganisation/home-assistant-appdaemon/commit/070123cecd32717056b72db1fd4c615eed8b1188))
+
+- **deps**: Update astral-sh/setup-uv action to v10.4.1
+  ([#376](https://github.com/worganisation/home-assistant-appdaemon/pull/376),
+  [`435003a`](https://github.com/worganisation/home-assistant-appdaemon/commit/435003a5efedaa6acddb13adaa5fd95bfc5e11a0))
+
+- **sync**: Pin github-config-files workflows to 0.14.0
+  ([#370](https://github.com/worganisation/home-assistant-appdaemon/pull/370),
+  [`4965e32`](https://github.com/worganisation/home-assistant-appdaemon/commit/4965e323461ab4d5bdd928f66b9f0287753b0130))
+
+- **sync**: Pin github-config-files workflows to 0.14.2
+  ([#373](https://github.com/worganisation/home-assistant-appdaemon/pull/373),
+  [`a87860c`](https://github.com/worganisation/home-assistant-appdaemon/commit/a87860c441054c8f120c060f9983373f7bfc9ff7))
+
+- **sync**: Pin github-config-files workflows to 0.14.4
+  ([#374](https://github.com/worganisation/home-assistant-appdaemon/pull/374),
+  [`6f4c109`](https://github.com/worganisation/home-assistant-appdaemon/commit/6f4c1096b9c148e3d835dccbeef9787f33153d32))
+
+
 ## v0.42.1 (2026-11-27)
 
 ### Bug Fixes
