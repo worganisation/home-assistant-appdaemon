@@ -99,7 +99,7 @@ class PlantScales(Hass):
         Raises:
             RuntimeError: Home Assistant rejects a publish action.
         """
-        points = self.initial.get(text(probe.source, "entity_id"))
+        points = self.initial.get(text(probe.source, "entity_id"), {"dry": 0, "wet": 100})
         for key in (*POINTS, SCALE):
             uid = probe.unique_id(key)
             missing = uid not in probe.entities
