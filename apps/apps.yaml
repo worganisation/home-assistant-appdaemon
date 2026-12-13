@@ -1,5 +1,15 @@
 ---
 
+# Zigbee plant moisture scales
+
+plant_scales:
+  module: plant_scales.app
+  class: PlantScales
+  initial_points:
+    sensor.monstera_adansonii_soil_moisture:
+      dry: 13
+      wet: 44
+
 # Native Statistics helpers
 
 statistics_sensor_manager:
