@@ -13,6 +13,12 @@ statistics_sensor_manager:
   debounce: 2
   storage_path: /data/statistics_manager/ownership.json
 
+# Plant moisture guidance
+
+plant_watering_forecast:
+  module: plant_forecast.app
+  class: PlantForecast
+
 # AppDaemon Updater
 
 appdaemon_updater:
