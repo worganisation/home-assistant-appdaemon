@@ -17,8 +17,6 @@ from .model import HEARTBEAT, POINTS, SCALE, Probe, discover, percentage, scaled
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
-    from statistics_manager.model import Record
-
 
 class PlantScales(Hass):
     """Keep calibration on the physical probe across entity renames and restarts."""
@@ -123,26 +121,53 @@ class PlantScales(Hass):
             if missing:
                 self.next_scan = min(self.next_scan, monotonic() + 30)
 
-    async def value(self, row: Record | None) -> float | None:
-        """Read an enabled entity from the local state cache.
-
-        Args:
-            row: Current registry entry, if discovered.
+    async def readings(self) -> dict[str, float | None]:
+        """Read cached values and batch new entities missing from AppDaemon's cache.
 
         Returns:
-            A valid percentage or None while missing or unavailable.
+            Percentages indexed by MQTT unique ID for this refresh.
+
+        Raises:
+            ValueError: A registry row is missing an entity ID or unique ID.
         """
-        if not row or row.get("disabled_by"):
-            return None
+        values: dict[str, float | None] = {}
+        missing: dict[str, str] = {}
+        for probe in self.probes:
+            companions = (
+                probe.entities.get(probe.unique_id(key)) for key in (*POINTS, SCALE)
+            )
+            for row in (probe.source, *companions):
+                if not row or row.get("disabled_by"):
+                    continue
 
-        state = await cast("Awaitable[object]", self.get_state(text(row, "entity_id")))
-        return percentage(state)
+                entity = text(row, "entity_id")
+                uid = text(row, "unique_id")
+                state = await cast("Awaitable[object]", self.get_state(entity))
+                if state is None:
+                    missing[entity] = uid
+                else:
+                    values[uid] = percentage(state)
 
-    async def update(self, probe: Probe) -> None:
+        if missing:
+            result = await cast(
+                "Awaitable[object]",
+                self.render_template(
+                    "{{ dict(zip(ids, ids | map('states'))) | to_json }}",
+                    variables={"ids": list(missing)},
+                ),
+            )
+            if isinstance(result, dict):
+                for entity, uid in missing.items():
+                    values[uid] = percentage(result.get(entity))
+
+        return values
+
+    async def update(self, probe: Probe, values: dict[str, float | None]) -> None:
         """Publish changes and hide the enabled source after HA confirms the scale.
 
         Args:
             probe: Current source and its MQTT companions.
+            values: Raw and companion percentages from this refresh.
 
         Raises:
             RuntimeError: Home Assistant rejects a publish or visibility update.
@@ -153,9 +178,9 @@ class PlantScales(Hass):
         if not target or target.get("disabled_by"):
             return
 
-        raw = await self.value(probe.source)
-        dry = await self.value(probe.entities.get(probe.unique_id("dry")))
-        wet = await self.value(probe.entities.get(probe.unique_id("wet")))
+        raw = values.get(text(probe.source, "unique_id"))
+        dry = values.get(probe.unique_id("dry"))
+        wet = values.get(probe.unique_id("wet"))
         moisture = scaled(raw, dry, wet)
         source = text(probe.source, "entity_id")
         payload = json.dumps(
@@ -176,7 +201,7 @@ class PlantScales(Hass):
             moisture is None
             or probe.source.get("hidden_by")
             or target.get("hidden_by")
-            or await self.value(target) != moisture
+            or values.get(probe.unique_id(SCALE)) != moisture
         ):
             return
 
@@ -218,12 +243,13 @@ class PlantScales(Hass):
                     self.probes = []
                     raise
 
+            values = await self.readings()
             for probe in self.probes:
                 try:
                     if scan:
                         await self.configure(probe)
 
-                    await self.update(probe)
+                    await self.update(probe, values)
                 except Exception as exc:
                     self.log(
                         "Plant scale for %s failed: %s",
