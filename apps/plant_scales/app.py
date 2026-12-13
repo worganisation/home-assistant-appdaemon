@@ -148,7 +148,10 @@ class PlantScales(Hass):
                 else:
                     values[uid] = percentage(state)
 
-        if missing:
+        if not missing:
+            return values
+
+        try:
             result = await cast(
                 "Awaitable[object]",
                 self.render_template(
@@ -156,9 +159,13 @@ class PlantScales(Hass):
                     variables={"ids": list(missing)},
                 ),
             )
-            if isinstance(result, dict):
-                for entity, uid in missing.items():
-                    values[uid] = percentage(result.get(entity))
+            fresh = record(result)
+        except Exception as exc:
+            self.log("Cannot read uncached plant states: %s", exc, level="WARNING")
+            return values
+
+        for entity, uid in missing.items():
+            values[uid] = percentage(fresh.get(entity))
 
         return values
 
