@@ -1,5 +1,9 @@
 # Home Assistant: AppDaemon
 
+## Plant moisture scales
+
+The [plant scales app](apps/plant_scales/README.md) adds dry and wet calibration controls and a scaled moisture sensor to each AOYAN AY-303Z device in Home Assistant.
+
 ## Native Statistics helpers
 
 The [Statistics sensor manager](apps/statistics_manager/README.md) creates and maintains native Home Assistant Statistics helpers from directly assigned entity labels.
