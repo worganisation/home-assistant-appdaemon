@@ -95,6 +95,22 @@ consistency. Completed days with notes receive a cached Qwen narrative after 04:
 Editing a completed day invalidates and regenerates its narrative; AI failures never
 replace or block deterministic statistics.
 
+### Automatic completion
+
+`template_evaluation_enabled` gates completion across all users. Requirement checks and dependency subscriptions operate independently. Review every slot's mode before enabling the gate. Save the expression in `text.<user>_habit_<slot>_completion_template` first (255 characters maximum), then select the mode in `select.<user>_habit_<slot>_completion_mode`. To stop, select `manual` before clearing the expression. Check `watched_entities` and `template_error` on the slot's name text entity.
+
+`instant` evaluates the current value after a trailing debounce. A true first sample at startup, after configuration or on a fresh local day can complete the habit. Use a retained timestamp bounded to today for short signals. For a sensor that stores a Unix timestamp in its session attribute, use a single line such as
+
+```jinja
+{% set s = state_attr('sensor.session', 'session') %}{% set t = s.get('completed_at', 0) | float(0) if s is mapping else 0 %}{{ as_timestamp(today_at('00:00')) <= t <= as_timestamp(now()) }}
+```
+
+Use literal entity IDs known when listeners are built. State changes trigger evaluation. Attribute-only changes, dynamic entity references and the passage of time alone do not reliably wake an instant template. Check subscriptions after changing the expression or restoring missing entities. A completed habit ignores further positive evaluations. Manually clearing an automatic completion suppresses further automatic completion for that day.
+
+`continuous` requires an uninterrupted observed interval. `summed` banks observed intervals within the day. Both require a binary habit and also watch `sensor.time`. Restart discards an in-flight interval and retains banked time.
+
+### Completion history
+
 Habit completion history is stored by local calendar date:
 
 - Binary habits store `1` when complete.

@@ -825,8 +825,29 @@ class HabitTracker(hass.Hass):
         self.store.save()
         self._publish_mood_state(user)
 
-    def _set_completion(self, user: str, slot: int, count: int) -> None:
+    def _set_completion(
+        self,
+        user: str,
+        slot: int,
+        count: int,
+        *,
+        evaluated_day: str | None = None,
+    ) -> None:
+        """Record a daily count unless the template belongs to a different day.
+
+        Args:
+            user: Habit owner.
+            slot: Stable habit number.
+            count: Daily total, or zero to clear it.
+            evaluated_day: Local date on which template evaluation began.
+        """
         day = self.datetime().date().isoformat()
+        if evaluated_day is not None:
+            if evaluated_day != day:
+                return
+
+            self.log("Habit template completed %s slot %s", user, slot)
+
         values = self.store.data.users[user].completions.setdefault(slot, {})
         if count:
             values[day] = count
@@ -1562,7 +1583,16 @@ class HabitTracker(hass.Hass):
         return progress
 
     def _render_truthy(self, user: str, slot: int, template: str) -> bool:
-        """Render a template, treating any failure as falsy."""
+        """Render a completion condition and record failures on the slot.
+
+        Args:
+            user: Habit owner.
+            slot: Stable habit number.
+            template: Home Assistant expression.
+
+        Returns:
+            True only for a successful, positive result.
+        """
         key = (user, slot)
         try:
             rendered = self.render_template(template)
@@ -1570,7 +1600,8 @@ class HabitTracker(hass.Hass):
             self.error("Habit template failed for %s slot %s: %s", user, slot, error)
             self._template_errors[key] = str(error)
             return False
-        truthy = coerce_truthy(rendered)
+
+        truthy = None if rendered is None else coerce_truthy(rendered)
         if truthy is None:
             self.error(
                 "Habit template for %s slot %s returned an unusable value: %r",
@@ -1580,6 +1611,7 @@ class HabitTracker(hass.Hass):
             )
             self._template_errors[key] = f"unusable template result: {rendered!r}"
             return False
+
         self._template_errors[key] = None
         return truthy
 
@@ -1680,21 +1712,31 @@ class HabitTracker(hass.Hass):
         return required
 
     def _evaluate_template(self, user: str, slot: int) -> None:  # noqa: C901, PLR0911
-        """Evaluate one slot's completion template and act on the result."""
+        """Evaluate a due habit against its current local day.
+
+        Args:
+            user: Habit owner.
+            slot: Stable habit number.
+        """
         data = self.store.data.users[user]
         config = data.habits.get(slot)
         if config is None or not config.configured:
             return
+
         if not self._evaluate_requirement(user, slot):
             return
+
         if not self.template_evaluation_enabled:
             return
+
         if not config.completion_mode.is_event_driven:
             if data.template_progress.pop(slot, None) is not None:
                 self.store.save()
             return
+
         if not config.completion_template.strip():
             return
+
         today = self.datetime().date().isoformat()
         previous = data.template_progress.get(slot)
         progress_before = (
@@ -1706,6 +1748,7 @@ class HabitTracker(hass.Hass):
             self._save_template_progress_if_changed(progress, progress_before)
             self._publish_template_attributes_if_changed(user, slot)
             return
+
         if self._is_complete_today(user, slot):
             self.templates.cancel_duration(user, slot)
             progress.truthy_since = None
@@ -1713,8 +1756,10 @@ class HabitTracker(hass.Hass):
             self._save_template_progress_if_changed(progress, progress_before)
             self._publish_template_attributes_if_changed(user, slot)
             return
+
         now = self._aware_now()
         now_truthy = self._render_truthy(user, slot, config.completion_template)
+
         if config.completion_mode is CompletionMode.INSTANT:
             completed = self._apply_instant_mode(
                 user,
@@ -1732,9 +1777,9 @@ class HabitTracker(hass.Hass):
                 now_truthy=now_truthy,
                 now=now,
             )
+
         if completed:
-            self.log("Habit template completed %s slot %s", user, slot)
-            self._set_completion(user, slot, 1)
+            self._set_completion(user, slot, 1, evaluated_day=today)
         else:
             self._save_template_progress_if_changed(progress, progress_before)
             self._publish_template_attributes_if_changed(user, slot)
