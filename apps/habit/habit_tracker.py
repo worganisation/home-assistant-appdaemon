@@ -603,7 +603,7 @@ class HabitTracker(hass.Hass):
             OSError: The check-in could not be written to disk.
         """
         del event_type, kwargs
-        payload = data.get("checkin")
+        payload = data.get("submission")
         if not isinstance(payload, dict):
             self.error("Missing mood widget check-in")
             return
