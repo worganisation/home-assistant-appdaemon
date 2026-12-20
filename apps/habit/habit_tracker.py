@@ -255,6 +255,9 @@ class HabitTracker(hass.Hass):
             self._handle_notification_cleared,
             "mobile_app_notification_cleared",
         )
+        if "will" in self.users:
+            self.listen_event(self._handle_mood_widget, "will_mood_widget")
+
         for user in self.users:
             self.run_daily(self._midnight_rollover, time(), user=user)
             self.run_daily(self._logical_day_rollover, time(4), user=user)
@@ -583,6 +586,101 @@ class HabitTracker(hass.Hass):
         self.store.save()
         self._publish_mood_state(user)
 
+    def _handle_mood_widget(
+        self,
+        event_type: str,
+        data: dict[str, object],
+        **kwargs: object,
+    ) -> None:
+        """Handle a Home Assistant mood widget event without logging private notes.
+
+        Args:
+            event_type: Home Assistant event name.
+            data: Event payload containing the check-in fields.
+            **kwargs: AppDaemon callback metadata.
+
+        Raises:
+            OSError: The check-in could not be written to disk.
+        """
+        del event_type, kwargs
+        payload = data.get("checkin")
+        if not isinstance(payload, dict):
+            self.error("Missing mood widget check-in")
+            return
+
+        try:
+            self._apply_widget_checkin(payload)
+        except ValueError as error:
+            self.error("Rejected mood widget check-in: %s", error)
+
+    def _apply_widget_checkin(self, payload: dict[str, object]) -> None:
+        """Record Will's widget tap or attach a note to that specific tap.
+
+        Args:
+            payload: The phone's check-in ID and either a mood or a note.
+
+        Raises:
+            ValueError: The request is invalid or conflicts with a stored check-in.
+            OSError: The check-in could not be written to disk.
+        """
+        checkin_id = payload.get("checkin_id")
+        if not isinstance(checkin_id, str) or not re.fullmatch(
+            "[0-9a-f]{32}",
+            checkin_id,
+        ):
+            raise ValueError("invalid widget check-in ID")
+
+        user = "will"
+        data = self.store.data.users[user]
+        request_id = f"widget:{checkin_id}"
+        checkin = next(
+            (item for item in reversed(data.mood_checkins) if item.id == checkin_id),
+            None,
+        )
+        if checkin is not None and request_id not in data.mood_request_ids:
+            raise ValueError("not a recent widget check-in")
+
+        if payload.keys() == {"checkin_id", "mood"}:
+            mood = payload["mood"]
+            if not isinstance(mood, str):
+                raise ValueError("invalid widget mood")
+
+            if checkin is None:
+                self._create_mood_checkin(
+                    user,
+                    mood=mood,
+                    note="",
+                    source="dashboard",
+                    request_id=request_id,
+                    widget_id=checkin_id,
+                )
+                return
+
+            if checkin.mood != mood:
+                raise ValueError("widget check-in already has a different mood")
+
+        elif payload.keys() == {"checkin_id", "note"} and checkin is not None:
+            note = payload["note"]
+            if (
+                not isinstance(note, str)
+                or not note.strip()
+                or len(note) > MAX_MOOD_NOTE_LENGTH
+            ):
+                raise ValueError("invalid widget note")
+
+            self._validate_mood_edit_day(
+                date.fromisoformat(checkin.logical_date),
+                today=self._logical_today(),
+            )
+            if checkin.note != note:
+                self._save_mood_note(user, checkin, note)
+                return
+
+        else:
+            raise ValueError("invalid or unknown widget check-in")
+
+        self._publish_mood_state(user)
+
     def _create_mood_checkin(
         self,
         user: str,
@@ -593,22 +691,46 @@ class HabitTracker(hass.Hass):
         occurred_at: datetime | None = None,
         logical_day: date | None = None,
         request_id: str | None = None,
+        widget_id: str | None = None,
     ) -> MoodCheckIn | None:
+        """Persist a check-in and refresh mood summaries and reminders.
+
+        Args:
+            user: Tracker owner.
+            mood: Mood label selected by the user.
+            note: Initial text for this check-in.
+            source: Origin recorded in the tracker store.
+            occurred_at: Observation time, defaulting to now.
+            logical_day: Day to record, defaulting to the observation's logical day.
+            request_id: Optional identifier for suppressing duplicate requests.
+            widget_id: Phone-assigned ID for a tap independent of the dashboard draft.
+
+        Returns:
+            The new check-in, or None for a repeated request.
+
+        Raises:
+            ValueError: The supplied mood, source or observation is invalid.
+            OSError: The check-in could not be written to disk.
+        """
         data = self.store.data.users[user]
         if mood not in MOOD_OPTIONS[1:]:
             raise ValueError("invalid mood option")
+
         if request_id is not None and request_id in data.mood_request_ids:
             return None
+
         now = self._aware_now()
         occurrence = occurred_at or now
         if occurrence.tzinfo is None:
             occurrence = occurrence.replace(tzinfo=self._local_timezone())
+
         occurrence = occurrence.astimezone(self._local_timezone())
         target_day = logical_day or logical_date_for(occurrence)
         self._validate_mood_edit_day(target_day, today=logical_date_for(now))
+
         timestamp = datetime.now(UTC).isoformat()
         checkin = MoodCheckIn(
-            id=uuid.uuid4().hex,
+            id=widget_id or uuid.uuid4().hex,
             logical_date=target_day.isoformat(),
             mood=mood,
             note=note[:MAX_MOOD_NOTE_LENGTH],
@@ -620,15 +742,40 @@ class HabitTracker(hass.Hass):
         first_for_today = not self._has_mood_for_day(data, logical_date_for(now))
         data.mood_checkins.append(checkin)
         data.mood_narratives.pop(checkin.logical_date, None)
-        data.mood_note_draft = ""
+        if widget_id is None:
+            data.mood_note_draft = ""
+
         self._remember_mood_request(data, request_id)
         if first_for_today and target_day == logical_date_for(now):
             self._clear_mood_pending(user)
+
         self._finish_mood_mutation(user, "create", checkin)
         self._clear_mood_notifications(user)
         if target_day < logical_date_for(now):
             self._generate_mood_narrative(user, target_day)
+
         return checkin
+
+    def _save_mood_note(self, user: str, checkin: MoodCheckIn, note: str) -> None:
+        """Save a note without changing the mood or observation time.
+
+        Args:
+            user: Tracker owner.
+            checkin: Stored observation to annotate.
+            note: Text submitted for this observation.
+
+        Raises:
+            ValueError: The observation is invalid.
+            OSError: The note could not be written to disk.
+        """
+        checkin.note = note[:MAX_MOOD_NOTE_LENGTH]
+        checkin.updated_at = datetime.now(UTC).isoformat()
+        checkin.__post_init__()
+        self.store.data.users[user].mood_narratives.pop(checkin.logical_date, None)
+        self._finish_mood_mutation(user, "update", checkin)
+
+        if (day := date.fromisoformat(checkin.logical_date)) < self._logical_today():
+            self._generate_mood_narrative(user, day)
 
     def _update_mood_checkin(
         self,
@@ -3016,9 +3163,19 @@ class HabitTracker(hass.Hass):
     def _handle_notification_action(  # noqa: C901, PLR0911, PLR0912
         self,
         event_type: str,
-        data: dict[str, Any],
-        **kwargs: Any,
+        data: dict[str, object],
+        **kwargs: object,
     ) -> None:
+        """Apply the habit or mood action selected in a phone notification.
+
+        Args:
+            event_type: Home Assistant event name.
+            data: The action identifier and optional text reply.
+            **kwargs: AppDaemon callback metadata.
+
+        Raises:
+            OSError: The action could not be written to disk.
+        """
         del event_type, kwargs
         action = data.get("action")
         if not isinstance(action, str):
@@ -3057,19 +3214,7 @@ class HabitTracker(hass.Hass):
                     self.store.data.users[user],
                     checkin_id,
                 )
-                checkin.note = reply[:MAX_MOOD_NOTE_LENGTH]
-                checkin.updated_at = datetime.now(UTC).isoformat()
-                checkin.__post_init__()
-                self.store.data.users[user].mood_narratives.pop(
-                    checkin.logical_date,
-                    None,
-                )
-                self._finish_mood_mutation(user, "update", checkin)
-                if date.fromisoformat(checkin.logical_date) < self._logical_today():
-                    self._generate_mood_narrative(
-                        user,
-                        date.fromisoformat(checkin.logical_date),
-                    )
+                self._save_mood_note(user, checkin, reply)
                 self._clear_notification(user, f"{user}_mood_note_{checkin.id}")
             except ValueError as error:
                 self.error("Rejected mood note reply %s: %s", action, error)

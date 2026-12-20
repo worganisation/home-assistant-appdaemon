@@ -67,6 +67,12 @@ The existing unsuffixed mood select, note, streak, and reminder IDs are preserve
 Hidden editor entities expose a selected check-in, logical date, optional time, mood,
 note, save action, and delete action for the current and previous six logical days.
 
+## Android mood widget
+
+Home Assistant sends `will_mood_widget` with a nested `checkin` object. Each tap supplies a fresh `checkin_id` (32 lowercase hexadecimal characters) and a `mood` of `Very Low`, `Low`, `Okay`, `Good` or `Great`. An optional follow-up supplies the same `checkin_id` and a nonblank `note` of up to 1,024 characters. The tracker assigns these entries to Will and keeps the dashboard draft separate.
+
+The widget uses the dashboard source and a `widget:` request ID in the tracker's 100 most recent requests. The note must target one of those widget entries within the seven-day editing window. Retrying an identical submission republishes the mood summary without recording another change. Home Assistant checks the matching `id` and submitted value in `sensor.will_mood_summary`'s `diary_checkins` attribute to confirm the write.
+
 ## Persistence
 
 The default data directory is:
