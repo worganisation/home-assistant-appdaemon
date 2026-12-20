@@ -372,6 +372,7 @@ class UserData:
     mood_note_draft: str = ""
     mood_narratives: dict[str, str] = field(default_factory=dict)
     mood_request_ids: list[str] = field(default_factory=list)
+    mood_widget_receipts: dict[str, bool] = field(default_factory=dict)
     mood_context_prompts_enabled: bool | None = None
     mood_context_cooldown_minutes: int = 90
     mood_context_away_threshold_minutes: int = 120
@@ -427,8 +428,12 @@ class UserData:
         if len(self.mood_calendar_prompted) > MAX_MOOD_CALENDAR_DECISIONS:
             raise ValueError("too many retained mood calendar prompt ids")
 
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize user data."""
+    def to_dict(self) -> dict[str, object]:
+        """Serialize user data.
+
+        Returns:
+            The user's persistent habit and mood state.
+        """
         return {
             "habits": {
                 str(slot): config.to_dict() for slot, config in self.habits.items()
@@ -456,6 +461,7 @@ class UserData:
             "mood_note_draft": self.mood_note_draft,
             "mood_narratives": self.mood_narratives,
             "mood_request_ids": self.mood_request_ids,
+            "mood_widget_receipts": self.mood_widget_receipts,
             "mood_context_prompts_enabled": self.mood_context_prompts_enabled,
             "mood_context_cooldown_minutes": self.mood_context_cooldown_minutes,
             "mood_context_away_threshold_minutes": (
@@ -478,8 +484,19 @@ class UserData:
         }
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> Self:
-        """Parse and validate persisted user data."""
+    def from_dict(cls, value: dict[str, object]) -> Self:
+        """Parse and validate persisted user data.
+
+        Args:
+            value: Stored fields for one user.
+
+        Returns:
+            The validated habit and mood state.
+
+        Raises:
+            TypeError: A stored field has the wrong type.
+            ValueError: A stored value is outside its supported range.
+        """
         raw_habits = _mapping(value, "habits")
         raw_completions = _mapping(value, "completions")
         habits = {
@@ -524,6 +541,19 @@ class UserData:
             isinstance(item, str) for item in raw_request_ids
         ):
             raise TypeError("mood_request_ids must be a string list")
+
+        receipts = _mapping(value, "mood_widget_receipts")
+        if not all(isinstance(noted, bool) for noted in receipts.values()):
+            raise TypeError("mood widget receipts must be boolean flags")
+
+        for request_id in raw_request_ids:
+            if request_id.startswith("widget:"):
+                checkin_id = request_id.removeprefix("widget:")
+                receipts.setdefault(
+                    checkin_id,
+                    any(entry.id == checkin_id and entry.note for entry in mood_checkins),
+                )
+
         raw_pending_mood = value.get("pending_mood_reminder")
         pending_mood = (
             None
@@ -551,6 +581,7 @@ class UserData:
             mood_note_draft=_string(value, "mood_note_draft", ""),
             mood_narratives=mood_narratives,
             mood_request_ids=list(raw_request_ids),
+            mood_widget_receipts=receipts,
             mood_context_prompts_enabled=_optional_boolean(
                 value,
                 "mood_context_prompts_enabled",
@@ -836,7 +867,7 @@ def summarize_mood_day(
     entries = [item for item in checkins if item.logical_date == logical_day.isoformat()]
     if not entries:
         return None
-    entries.sort(key=_mood_checkin_sort_key)
+    entries.sort(key=mood_checkin_sort_key)
     scores = [item.score for item in entries]
     first_score = scores[0]
     latest_score = scores[-1]
@@ -886,8 +917,21 @@ def calculate_mood_streak(
     )
 
 
-def _mood_checkin_sort_key(checkin: MoodCheckIn) -> tuple[str, str, str]:
-    return (checkin.occurred_at or "", checkin.created_at, checkin.id)
+def mood_checkin_sort_key(checkin: MoodCheckIn) -> tuple[str, float, str, str]:
+    """Order observations by their actual instant across daylight-saving changes.
+
+    Args:
+        checkin: A dated mood observation.
+
+    Returns:
+        The logical date, occurrence instant, creation time and stable ID.
+    """
+    instant = (
+        datetime.fromisoformat(checkin.occurred_at).timestamp()
+        if checkin.occurred_at
+        else float("-inf")
+    )
+    return checkin.logical_date, instant, checkin.created_at, checkin.id
 
 
 def normalize_spare_slot(data: UserData) -> tuple[int | None, tuple[int, ...]]:

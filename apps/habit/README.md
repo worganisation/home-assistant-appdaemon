@@ -69,9 +69,11 @@ note, save action, and delete action for the current and previous six logical da
 
 ## Android mood widget
 
-Home Assistant sends `will_mood_widget` with a nested `submission` object. Each tap supplies a fresh `checkin_id` (32 lowercase hexadecimal characters) and a `mood` of `Very Low`, `Low`, `Okay`, `Good` or `Great`. An optional follow-up supplies the same `checkin_id` and a nonblank `note` of up to 1,024 characters. The tracker assigns these entries to Will and keeps the dashboard draft separate.
+Home Assistant sends `will_mood_widget` with a unique `receipt_id` per delivery and a nested `submission`. Each tap supplies a stable `checkin_id` (32 lowercase hexadecimal characters), a `mood` of `Very Low`, `Low`, `Okay`, `Good` or `Great`, and the tap's UTC `occurred_at` timestamp ending in `Z`. Saving a note sends the same fields plus a nonblank `note` of up to 1,024 characters. A combined submission can arrive before the initial tap. A standalone tap without a timestamp uses the arrival time, and a standalone note requires an existing widget ID.
 
-The widget uses the dashboard source and a `widget:` request ID in the tracker's 100 most recent requests. The note must target one of those widget entries within the seven-day editing window. Retrying an identical submission republishes the mood summary without recording another change. Home Assistant checks the matching `id` and submitted value in `sensor.will_mood_summary`'s `diary_checkins` attribute to confirm the write.
+The tracker uses the original observation time to assign Will's logical day in Europe/London. Offline check-ins can arrive beyond the dashboard's seven-day editing window and the diary's 28-day export window. The dashboard draft is independent of the widget.
+
+The store commits each observation and its per-ID receipt together. The receipt records whether the widget supplied a note and survives deletion of the observation. Retries and late notes preserve manual edits and deletions. Once the tracker has processed an ID, it confirms each valid delivery attempt by publishing `widget_receipt` on `sensor.will_mood_summary` without retaining that token on the broker.
 
 ## Persistence
 
@@ -85,14 +87,7 @@ The default data directory is:
 retained as `store.json.backup`, and invalid files are quarantined. Completion changes
 are additionally appended to `completions.jsonl`.
 
-Mood data uses schema v3 timestamped check-ins. Each record has a stable ID, logical
-date, optional occurrence time, mood, note, source, and audit timestamps. Logical mood
-days run from 04:00 to 03:59 in `Europe/London`; entries and notes are retained
-indefinitely, while changes are limited to the current and previous six logical days.
-Migration from schema v2 is deterministic, keeps unknown historical times empty,
-attaches the current note to its matching entry, and writes a one-time
-`store.json.schema-v2-backup` before accepting v3 writes. Mood mutations are also
-written to `mood-checkins.jsonl`.
+Mood records have a stable ID, logical date, optional occurrence time, mood, note, source and audit timestamps. Logical days run from 04:00 to 03:59 in `Europe/London`. Entries and notes are retained indefinitely. The dashboard editor covers the current and previous six logical days. The tracker preserves an older schema in a versioned backup before saving the upgraded store. Mood mutations are also written to `mood-checkins.jsonl`.
 
 Daily mood summaries include average, minimum, maximum, count, first-to-last
 direction, and a mixed flag when the range is at least two points. Current and longest
