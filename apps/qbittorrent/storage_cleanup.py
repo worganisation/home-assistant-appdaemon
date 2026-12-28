@@ -12,7 +12,7 @@ from appdaemon.plugins.hass.hassapi import Hass
 from mam.model import is_mam_tracker
 from requests import RequestException, Response, Session
 
-from qbittorrent.activity import SAMPLE_INTERVAL, ActivityHistory
+from qbittorrent.activity import ACTIVITY_GRACE, SAMPLE_INTERVAL, ActivityHistory
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,6 +39,7 @@ class TorrentCandidate:
     seeding_seconds: int
     productivity: float
     last_activity: float
+    in_upload_grace: bool
 
     @property
     def size_formatted(self) -> str:
@@ -88,7 +89,15 @@ class QbittorrentWebApi:
         )
 
     def ranked_seeders(self) -> list[TorrentCandidate]:
-        """Return eligible seeders after checking every configured tracker."""
+        """Return tracker-checked candidates from the preferred available tier.
+
+        Returns:
+            Ranked seeders, including the fallback tier only when every
+            tracker-eligible seeder outside upload grace is uploading.
+
+        Raises:
+            QbittorrentError: If the API or tracker checks fail.
+        """
         with self._authenticated_session() as session:
             torrents = self._json_list(
                 self._request(
@@ -104,7 +113,11 @@ class QbittorrentWebApi:
             )
             deadline = monotonic() + 120
             eligible: list[TorrentCandidate] = []
+            has_idle_outside_grace = False
             for candidate in ranked:
+                if candidate.in_upload_grace and has_idle_outside_grace:
+                    break
+
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise QbittorrentError("qBittorrent tracker check timed out")
@@ -119,15 +132,31 @@ class QbittorrentWebApi:
                 )
                 if not any(is_mam_tracker(item.get("url")) for item in trackers):
                     eligible.append(candidate)
+                    if not candidate.in_upload_grace and not candidate.is_uploading:
+                        has_idle_outside_grace = True
+
             return eligible
 
     def delete_with_files(
         self,
-        torrent_hash: str,
+        selected: TorrentCandidate,
         *,
         can_delete: Callable[[], bool],
     ) -> bool:
-        """Refresh torrent eligibility and Home Assistant state before deletion."""
+        """Recheck the selected torrent before deleting it with its files.
+
+        Args:
+            selected: Candidate and upload grace status from the full ranking.
+            can_delete: Callback checking current storage and cleanup mode.
+
+        Returns:
+            Whether the torrent passed the final checks and was deleted.
+
+        Raises:
+            QbittorrentError: If the API request or response is invalid.
+        """
+        torrent_hash = selected.hash
+
         with self._authenticated_session() as session:
             torrents = self._json_list(
                 self._request(
@@ -147,6 +176,9 @@ class QbittorrentWebApi:
             )
             if candidate is None or candidate.is_uploading:
                 return False
+            if candidate.in_upload_grace and not selected.in_upload_grace:
+                return False
+
             trackers = self._json_list(
                 self._request(
                     session,
@@ -269,7 +301,15 @@ def rank_seeders(
     *,
     history: ActivityHistory,
 ) -> list[TorrentCandidate]:
-    """Observe complete torrents and rank eligible ones by upload per byte stored."""
+    """Rank observed seeders by grace status and upload per byte stored.
+
+    Args:
+        torrents: Torrent records from qBittorrent.
+        history: Store for completed torrent observations.
+
+    Returns:
+        Ranked candidates for tracker and current upload checks.
+    """
     now = time()
     ranked: list[TorrentCandidate] = []
     for torrent in torrents:
@@ -302,12 +342,19 @@ def rank_seeders(
                 seeding_seconds=max(_as_int(torrent.get("seeding_time")), 0),
                 productivity=activity.productivity,
                 last_activity=activity.last_activity,
+                in_upload_grace=now - activity.last_activity < ACTIVITY_GRACE,
             ),
         )
 
     return sorted(
         ranked,
-        key=lambda item: (item.productivity, item.last_activity, -item.size, item.hash),
+        key=lambda item: (
+            item.in_upload_grace,
+            item.productivity,
+            item.last_activity,
+            -item.size,
+            item.hash,
+        ),
     )
 
 
@@ -454,8 +501,7 @@ class QbittorrentStorageCleanup(Hass):
                 title="qBittorrent storage full",
                 message=(
                     f"Storage is at {usage:.1f}%, but there are no seeding torrents "
-                    "eligible for cleanup. Activity and observation grace periods are "
-                    "respected; cleanup will retry in five minutes."
+                    "eligible for cleanup. Cleanup will retry in five minutes."
                 ),
                 icon="mdi:harddisk-alert",
             )
@@ -591,7 +637,7 @@ class QbittorrentStorageCleanup(Hass):
 
         try:
             deleted = self.client.delete_with_files(
-                candidate.hash,
+                candidate,
                 can_delete=lambda: self._ready_to_delete(automatic=automatic),
             )
         except (QbittorrentError, OSError, sqlite3.Error) as error:
