@@ -15,6 +15,7 @@ MIN_SCHEMA_VERSION: Final[int] = 1
 MAX_NAME_LENGTH: Final[int] = 255
 MAX_TEMPLATE_LENGTH: Final[int] = 255
 MAX_REPEAT_COUNT: Final[int] = 100
+MAX_RECENT_NUDGES: Final[int] = 8
 MAX_REPEAT_INTERVAL: Final[int] = 1440
 MAX_DURATION_MINUTES: Final[int] = 1440
 MAX_DAYS_PER_WEEK: Final[int] = 7
@@ -110,6 +111,7 @@ class HabitConfig:
     completion_template: str = ""
     completion_duration_minutes: int = 30
     requirement_template: str = ""
+    recent_nudges: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Reject malformed persisted or MQTT-provided configuration."""
@@ -159,8 +161,19 @@ class HabitConfig:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> Self:
-        """Parse and validate a configuration mapping."""
+    def from_dict(cls, value: dict[str, object]) -> Self:
+        """Load a habit and its bounded reminder history.
+
+        Args:
+            value: Stored configuration for one slot.
+
+        Returns:
+            Validated habit settings with the most recent nudges in send order.
+
+        Raises:
+            TypeError: A field has the wrong type.
+            ValueError: A setting is outside its supported range.
+        """
         return cls(
             slot=_integer(value, "slot"),
             name=_string(value, "name", ""),
@@ -197,6 +210,9 @@ class HabitConfig:
                 30,
             ),
             requirement_template=_string(value, "requirement_template", ""),
+            recent_nudges=_string_list(value.get("recent_nudges", []))[
+                -MAX_RECENT_NUDGES:
+            ],
         )
 
 

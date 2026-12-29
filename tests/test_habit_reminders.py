@@ -11,8 +11,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from apps.habit.habit_tracker import HabitTracker
-from apps.habit.messages import cheeky_draft
-from apps.habit.models import HabitConfig, HabitType, UserData, calculate_streak
+from apps.habit.models import (
+    MAX_RECENT_NUDGES,
+    HabitConfig,
+    HabitType,
+    UserData,
+    calculate_streak,
+)
 
 
 class StreakRiskTest(unittest.TestCase):
@@ -125,7 +130,7 @@ class HabitNotificationTest(unittest.TestCase):
 
     def test_ai_copy_gets_a_loud_warning_and_the_correct_action(self) -> None:
         """Even a model that says nothing about risk gets the correct warning."""
-        nudge = "Go do your skin care. Crusty is for baguettes."
+        nudge = "Have you done your skin care yet?"
         self.tracker.call_service.return_value = {"result": {"data": nudge}}
 
         self.tracker._send_reminder("will", 1, 1)
@@ -141,20 +146,77 @@ class HabitNotificationTest(unittest.TestCase):
             "MARK_HABIT_AS_COMPLETE__WILL__1",
         )
 
-    def test_weekly_grace_replaces_false_ai_warning_and_generic_repeats(self) -> None:
-        """A safe Wednesday gets rotating copy despite model errors or bad advice."""
+    def test_repeats_use_fresh_copy_and_remember_only_sent_messages(self) -> None:
+        """Give Qwen the sent line and use a runner-up when its favourite repeats."""
+        self.habit.repeat_count = 1
+        first = "Have you done your skin care yet?"
+        second = "Grab the moisturiser before bed."
+        self.tracker.call_service.side_effect = [
+            {"data": f"1. {first}\n2. Wash your face."},
+            {"success": True},
+            {
+                "data": f"Have you done your skincare yet!\nDon't lose your streak!\n{second}",
+            },
+            {"success": True},
+        ]
+
+        self.tracker._send_reminder("will", 1, 1)
+        self.tracker._send_reminder("will", 1, 2)
+
+        _, sent, repeat, resent = self.tracker.call_service.call_args_list
+        self.assertIn(first, sent.kwargs["variables"]["message"])
+        self.assertIn(first, repeat.kwargs["service_data"]["instructions"])
+        self.assertIn(second, resent.kwargs["variables"]["message"])
+        restored = HabitConfig.from_dict(self.habit.to_dict())
+        self.assertEqual(restored.recent_nudges, [first, second])
+
+    def test_history_tracks_only_confirmed_sends_and_stays_bounded(self) -> None:
+        """A failed send leaves the oldest entry intact until a successful send."""
+        history = [f"Text {i}" for i in range(MAX_RECENT_NUDGES)]
+        self.habit.recent_nudges = history.copy()
+        nudge = "Give your face a wash."
+        self.tracker.call_service.side_effect = [
+            {"data": nudge},
+            {"success": False},
+            {"data": nudge},
+            {"success": True},
+        ]
+
+        self.tracker._send_reminder("will", 1, 1)
+        self.assertEqual(self.habit.recent_nudges, history)
+        self.tracker._send_reminder("will", 1, 2)
+        self.assertEqual(self.habit.recent_nudges, [*history[1:], nudge])
+
+    def test_water_target_survives_while_invented_progress_is_filtered(self) -> None:
+        """Select the named quantity over invented progress or an unrelated target."""
+        self.habit.streak_min_days_per_week = 5
+        self.habit.name = "Drink 1L of Water"
+        nudge = "How's that 1L of water coming along?"
+        self.tracker.call_service.side_effect = [
+            {"data": f"1. Just 10% left!\n2. Drink 2L of water.\n3. {nudge}"},
+            {"success": True},
+        ]
+
+        self.tracker._send_reminder("will", 1, 1)
+
+        payload = self.tracker.call_service.call_args.kwargs["variables"]
+        self.assertEqual(payload["title"], self.habit.name)
+        self.assertEqual(payload["message"], nudge)
+        self.assertEqual(self.habit.recent_nudges, [nudge])
+
+    def test_weekly_grace_keeps_fallback_plain_on_invalid_copy(self) -> None:
+        """A safe Wednesday gets a plain reminder on bad advice or service errors."""
         self.habit.streak_min_days_per_week = 5
         self.habit.repeat_count = 2
         self.tracker.call_service.side_effect = [
             {"data": "Don't lose that streak!"},
-            None,
+            {"success": True},
             {"data": "It's time for your skin care habit."},
-            None,
+            {"success": True},
             TimeoutError,
-            None,
+            {"success": True},
         ]
 
-        messages = set()
         for index in range(1, 4):
             self.tracker._send_reminder("will", 1, index)
 
@@ -162,11 +224,8 @@ class HabitNotificationTest(unittest.TestCase):
             self.assertEqual(payload["title"], self.habit.name)
             self.assertEqual(
                 payload["message"],
-                cheeky_draft(self.habit, self.now.date(), index),
+                "Don't forget to mark Skin Care as complete!",
             )
-            messages.add(payload["message"])
-
-        self.assertEqual(len(messages), 3)
 
     def test_countable_repeats_keep_risk_on_failure_or_with_ai_off(self) -> None:
         """The deterministic warning and increment action survive missing AI text."""
@@ -203,6 +262,10 @@ class HabitNotificationTest(unittest.TestCase):
     def test_final_check_warns_only_on_a_pivotal_day(self) -> None:
         """The last call keeps its countdown with and without remaining grace."""
         self.tracker.datetime.return_value = self.now.replace(hour=23, minute=55)
+        nudge = "Already done? Log it before midnight."
+        self.tracker.call_service.return_value = {
+            "data": f"Go wash your face.\n{nudge}",
+        }
 
         for minimum, at_risk in ((5, False), (7, True)):
             self.habit.streak_min_days_per_week = minimum
@@ -213,5 +276,56 @@ class HabitNotificationTest(unittest.TestCase):
             self.assertEqual("STREAK AT RISK" in payload["title"], at_risk)
             self.assertEqual("streak" in payload["message"], at_risk)
             self.assertIn("before midnight", payload["message"])
+            if not at_risk:
+                self.assertEqual(payload["message"], nudge)
+
             self.assertEqual(payload["timeout"], 300)
             self.assertTrue(payload["chronometer"])
+
+    def test_slow_final_check_expires_at_midnight(self) -> None:
+        """A response crossing the deadline cannot prompt for the following day."""
+        self.tracker.datetime.return_value = self.now.replace(
+            hour=23,
+            minute=59,
+            second=50,
+        )
+
+        def late_reply(*_args: object, **_kwargs: object) -> dict[str, str]:
+            """Advance the local clock past midnight during the AI call.
+
+            Args:
+                _args: Service name.
+                _kwargs: Service parameters.
+
+            Returns:
+                A delayed AI task response.
+            """
+            self.tracker.datetime.return_value += timedelta(seconds=11)
+            return {"data": "Done? Log it before midnight."}
+
+        self.tracker.call_service.side_effect = late_reply
+        self.tracker._send_end_of_day_reminder("will", 1)
+
+        self.tracker.call_service.assert_called_once()
+        self.assertEqual(self.tracker.call_service.call_args.kwargs["timeout"], 7)
+        self.assertEqual(self.data.end_of_day_reminder_sent_days[1], "2026-12-30")
+
+    def test_last_seconds_leave_time_to_deliver_the_final_check(self) -> None:
+        """With no generation budget, send the plain logging cue and real warning."""
+        self.tracker.datetime.return_value = self.now.replace(
+            hour=23,
+            minute=59,
+            second=58,
+        )
+        self.tracker.call_service.return_value = {"success": True}
+
+        self.tracker._send_end_of_day_reminder("will", 1)
+
+        self.tracker.call_service.assert_called_once()
+        payload = self.tracker.call_service.call_args.kwargs["variables"]
+        self.assertEqual(payload["timeout"], 2)
+        self.assertEqual(
+            payload["message"],
+            "If you've already done Skin Care, log it before midnight. "
+            "Miss today and you lose your 2-day streak!",
+        )
