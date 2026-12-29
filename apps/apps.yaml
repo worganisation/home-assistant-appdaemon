@@ -126,6 +126,7 @@ habit_tracker:
     will:
       notify_script: script.notify_will
       dashboard_url: /home-will/health-fitness
+      cheeky_habit_reminders: true
       mood_reminders_default: true
       mood_context_prompts_default: true
       mood_receptive_entity: binary_sensor.will_mood_prompt_receptive

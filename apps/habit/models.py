@@ -769,6 +769,7 @@ class StreakStats:
     completion_rate_28_days: float
     compliance_rate_28_days: float
     not_required_days_28: int
+    streak_at_risk: bool
 
 
 def calculate_streak(
@@ -778,13 +779,27 @@ def calculate_streak(
     min_days_per_week: int,
     not_required_days: set[str] | None = None,
 ) -> StreakStats:
-    """Calculate streak and completion metrics for required and skipped days."""
+    """Calculate habit history metrics and whether missing today breaks a run.
+
+    Args:
+        completions: Counts by local ISO date.
+        today: Local calendar day of the calculation.
+        min_days_per_week: Required days per Monday to Sunday week.
+        not_required_days: Local ISO dates that preserve continuity without a count.
+
+    Returns:
+        The displayed streak, recent activity and risk for today.
+
+    Raises:
+        ValueError: A stored date is invalid.
+    """
     completed = {
         date.fromisoformat(day) for day, count in completions.items() if count > 0
     }
     skipped = {date.fromisoformat(day) for day in (not_required_days or set())}
     satisfied = completed | skipped
     anchor = today if today in satisfied else today - timedelta(days=1)
+
     streak = (
         _strict_daily_streak(satisfied, anchor)
         if min_days_per_week == MAX_DAYS_PER_WEEK
@@ -795,6 +810,7 @@ def calculate_streak(
             min_days_per_week=min_days_per_week,
         )
     )
+
     latest = max(completed, default=None)
     days_since = -1 if latest is None else (today - latest).days
     completed_28 = sum(
@@ -813,12 +829,46 @@ def calculate_streak(
     compliance_rate = (
         100.0 if required_28 == 0 else round(completed_required_28 / required_28 * 100, 1)
     )
+
     return StreakStats(
         streak,
         days_since,
         round(completed_28 / 28 * 100, 1),
         compliance_rate,
         skipped_28,
+        _streak_at_risk(satisfied, today, min_days_per_week),
+    )
+
+
+def _streak_at_risk(satisfied: set[date], today: date, minimum: int) -> bool:
+    """Check whether a miss makes an existing streak impossible to keep.
+
+    Args:
+        satisfied: Distinct completed or exempt days.
+        today: Local calendar day being considered.
+        minimum: Required days per week.
+
+    Returns:
+        Whether the run can continue only if today counts.
+    """
+    if today in satisfied:
+        return False
+
+    if minimum == MAX_DAYS_PER_WEEK:
+        return today - timedelta(days=1) in satisfied
+
+    monday = _week_start(today)
+    days_so_far = sum(monday <= day < today for day in satisfied)
+    days_left = MAX_DAYS_PER_WEEK - today.weekday()
+    if days_so_far + days_left != minimum:
+        return False
+
+    # A weekly run can bridge a gap even when yesterday's missing anchor
+    # temporarily puts the displayed streak at zero.
+    last_monday = monday - timedelta(weeks=1)
+    return (
+        days_so_far > 0
+        or sum(last_monday <= day < monday for day in satisfied) >= minimum
     )
 
 

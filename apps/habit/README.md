@@ -17,6 +17,7 @@ change.
 - `mqtt.py` publishes Home Assistant MQTT discovery, state, attributes, and
   availability.
 - `reminders.py` owns absolute next-fire timers per habit slot.
+- `messages.py` supplies playful drafts, checks generated habit copy and formats streak warnings.
 - `store.py` writes the versioned JSON store atomically and keeps a backup plus an
   append-only completion audit log.
 
@@ -184,6 +185,8 @@ events remove the sibling notification where the mobile app exposes them.
 Notifications are sent through the user's configured `script.notify_*` script. Their
 action button either marks a binary habit complete or increments a countable habit.
 
+Habit notifications mention a streak only when missing today breaks it. The title starts with **🚨 STREAK AT RISK** and the body spells out the loss. The app adds this warning to scheduled, repeat and end-of-day reminders independently of AI generation. For daily habits, yesterday must count. For weekly habits, an existing run is at risk when every remaining day through Sunday is essential to reach the minimum. A completed or exempt date counts once. A weekly run can still be saved after a gap, in which case the notification omits the length if the sensor reads zero.
+
 Each habit can also opt in to an independent end-of-day reminder with `switch.<user>_habit_<slot>_end_of_day_reminder`. At 23:55 local time, the app sends one final notification when that habit is still incomplete. The notification shows an Android countdown to local midnight and automatically dismisses at midnight. Late reminders use only the remaining seconds until midnight. This timer is derived from the fixed daily time rather than stored in `pending_reminders`, and it neither consumes nor changes the scheduled/repeating reminder chain. Enabling it after 23:55 sends the check immediately if the habit is still incomplete.
 
 At local midnight, habit values reset while historical completions remain available
@@ -193,11 +196,11 @@ roll at the 04:00 logical-day boundary instead.
 
 ## AI reminders
 
-When a habit's AI-reminder switch is enabled, or when a mood reminder fires, the
-app calls the configured `ai_task` entity and asks it for a short reminder.
-Context can include:
+Set `cheeky_habit_reminders: true` in a user's `user_config` to use playful habit reminders. Drafts rotate by local date, slot and attempt. With AI enabled the model gets the habit name, type and draft. It gets no mood notes or other personal context for jokes. The draft also works on its own when AI is off, fails or returns generic copy. The final check at 23:55 uses a separate set of lines about logging completed habits before midnight.
 
-- Current streak, completion age, and recent completion rate (habits).
+The default habit voice is neutral. Neutral AI reminders and scheduled mood reminders use the configured `ai_task` entity. Their context can include:
+
+- Completion age and recent completion rate (habits).
 - Current habit status, requirement state, compliance rate, and not-required count.
 - Mood streak and that today's mood is still unset (mood reminders).
 - Mood and mood note (habit reminders).
