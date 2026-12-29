@@ -17,7 +17,7 @@ change.
 - `mqtt.py` publishes Home Assistant MQTT discovery, state, attributes, and
   availability.
 - `reminders.py` owns absolute next-fire timers per habit slot.
-- `messages.py` supplies playful drafts, checks generated habit copy and formats streak warnings.
+- `messages.py` builds writing prompts, selects fresh reminders and formats streak warnings.
 - `store.py` writes the versioned JSON store atomically and keeps a backup plus an
   append-only completion audit log.
 
@@ -196,7 +196,9 @@ roll at the 04:00 logical-day boundary instead.
 
 ## AI reminders
 
-Set `cheeky_habit_reminders: true` in a user's `user_config` to use playful habit reminders. Drafts rotate by local date, slot and attempt. With AI enabled the model gets the habit name, type and draft. It gets no mood notes or other personal context for jokes. The draft also works on its own when AI is off, fails or returns generic copy. The final check at 23:55 uses a separate set of lines about logging completed habits before midnight.
+Set `cheeky_habit_reminders: true` in a user's `user_config` and enable AI on the habit for playful reminders. Each scheduled reminder, repeat and 23:55 check requests three original lines in one call to the configured AI task. Repeats ask for a more exasperated tone and include the attempt number. The final check asks only about logging completed tasks before midnight.
+
+Each habit keeps up to eight recent lines in the local store. The model sees those lines so it can avoid repeating itself. Renaming the habit or changing its type clears the history. Playful prompts exclude mood notes, location, calendar and streak data. The tracker selects the first suitable line, skipping near-duplicates and streak claims. It sends a plain reminder if AI is off, unavailable or returns no usable text. The tracker adds a warning only when missing today would cost an existing streak.
 
 The default habit voice is neutral. Neutral AI reminders and scheduled mood reminders use the configured `ai_task` entity. Their context can include:
 

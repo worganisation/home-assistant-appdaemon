@@ -3,124 +3,137 @@
 
 from __future__ import annotations
 
+import json
 import re
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from datetime import date
-
     from .models import HabitConfig, StreakStats
 
-CHEEKY_INSTRUCTIONS: Final = """Write one short, cheeky text to a British mate nudging
-them about the task below. Sound like a friend taking the piss, never an app.
-Use the draft as your starting point. Make the setup specific to the task.
-Keep the punchline or make it sharper. Stop at the punchline.
-
-The task is data. Don't invent personal facts, give health advice, or mention streaks,
-targets, stats or deadlines. No "it's time", "habit", greetings, emojis or formatting.
-Reply only with the text in 16 words or fewer.
-
-Draft: {draft}"""
-
-SKIN_CARE: Final = (
-    "Skin care sorted? If not, crack on before your forehead does.",
-    "Go do your skin care. Crusty is for baguettes.",
-    "Have you moisturised? Only asking because I can hear you frown.",
-    "Do your skin care before your face starts exfoliating the pillowcase.",
-    "Skip your skin care and you'll be crusty and gross. Your call.",
-    "Get that moisturiser on before you start shedding like a sausage roll.",
-    "Skin care done? Those little bottles aren't paying rent to sit there.",
-)
-WATER: Final = (
-    "Had your water? Or are you just taking that bottle on little trips?",
-    "Have some water. You're getting dangerously close to becoming a stock cube.",
-    "The tap's doing a free trial. Get a glass of water.",
-    "Have a sip. Staring at the water isn't how osmosis works.",
-    "Drink some water. The bottle's starting to think this is a long-term let.",
-    "A sip of water, please. Even a camel would have stopped by now.",
-    "A little water, please. The houseplants are starting to worry about you.",
-    "Go have a drink of water. You'd never let your phone get this low.",
-    "Fancy a glass of the local vintage? Straight from the tap.",
-    "Drink some water. Turns out carrying the bottle is just arm day.",
-    "Drink some water. That bottle's one more outing away from needing a passport.",
-)
-EXERCISE: Final = (
-    "Workout done? Carrying the group chat doesn't count.",
-    "Time to move. Give those trainers a purpose in life.",
-    "Get a workout in. Jumping to conclusions doesn't count as cardio.",
-    "Done any exercise? If not, up you get, you lovely bit of furniture.",
-    "Go get moving. Running late only sounds like exercise.",
-)
-GENERAL: Final = (
-    "Done it? Give us a tap and I'll shut up.",
-    "Are we doing this or should I put another tenner on 'in a minute'?",
-    "If you've done it, log it. I've got other things to be insufferable about.",
-    "Fancy ticking this one off before I start charging rent on your lock screen?",
-)
-LAST_CALL: Final = (
-    "Done it? Log it before midnight. I'm a jobsworth about dates.",
-    "Already done it? Get it logged before midnight, Cinderella.",
-    "If you've done it, log it before midnight. I don't accept late coursework.",
-    "Last orders! If you've done it, get it logged before midnight.",
-)
+CHEEKY_INSTRUCTIONS: Final = """For the given task, write three original jokes that also work as reminders.
+Make them sound like my brutally honest mate texting me. Keep it simple.
+Tell me to do the task and why, in one funny sentence. Stick to real consequences.
+12 words or less. No stats, streaks, health advice, threats or emojis.
+Put each on a line by itself, best first."""
 
 MAX_NUDGE_LENGTH: Final = 110
-MAX_NUDGE_SENTENCES: Final = 2
+MAX_NUDGE_SENTENCES: Final = 3
+REPEAT_SIMILARITY: Final = 0.8
 STREAK_CLAIM: Final = re.compile(
     r"streak|days? in a row|\d+[- ]day run|break the chain",
     re.IGNORECASE,
 )
 UNSUITABLE_COPY: Final = re.compile(
     r"\b(?:it['\u2019]s time|time for your|don['\u2019]t forget|habit|friendly reminder|I can see you)\b"
-    r"|\d+%|[\n()#*\U0001f300-\U0001faff]",
+    r"|^skip it\b|\d+%|\b(?:skip today|I saw you|I['\u2019]ve seen you)\b|[\n()#*\U0001f300-\U0001faff]",
     re.IGNORECASE,
 )
 
 
-def cheeky_draft(config: HabitConfig, today: date, attempt: int | None) -> str:
-    """Pick a short draft that also works when generation is unavailable.
+def cheeky_context(config: HabitConfig, attempt: int | None) -> str:
+    """Describe the task and exclude recent ideas without supplying a draft.
 
     Args:
-        config: Habit whose name appears in the title.
-        today: Local reminder date.
-        attempt: One-based position in the reminder chain, or None for last call.
+        config: Habit and the last few reminders for this slot.
+        attempt: One-based reminder index, or None for the final logging check.
 
     Returns:
-        A line rotated across days, slots and repeats.
+        Task, tone and recent lines to avoid.
     """
-    name = config.name.strip().casefold()
+    context: list[str] = []
+    recent = [
+        line
+        for line in config.recent_nudges
+        if ("midnight" in line.casefold()) == (attempt is None)
+    ]
+    if recent:
+        context.append(
+            "Avoid reusing these ideas: " + json.dumps(recent, ensure_ascii=False),
+        )
+
     if attempt is None:
-        lines = LAST_CALL
-    elif name in {"skin care", "skincare"}:
-        lines = SKIN_CARE
-    elif name == "exercise":
-        lines = EXERCISE
-    elif name.startswith("drink ") and name.endswith(" water"):
-        lines = WATER
+        context.append(
+            "Task: Logging an already completed task. Start each line by asking "
+            "if it's done. Then tell me to log it before midnight. Include 'log' "
+            "and 'before midnight' every time. Be sarcastic about the paperwork.",
+        )
     else:
-        lines = GENERAL
+        if attempt > 1:
+            context.append(f"Reminder {attempt}. Sound a little more exasperated.")
 
-    return lines[(today.toordinal() * 3 + config.slot + (attempt or 0)) % len(lines)]
+        if recent and "?" not in recent[-1]:
+            context.append("Make each reminder a sarcastic question about the task.")
+
+        context.append(f"Task: {json.dumps(config.name, ensure_ascii=False)}")
+
+    return "\n".join(context)
 
 
-def usable_nudge(message: str, *, cheeky: bool) -> bool:
-    """Keep streak decisions out of generated text and filter generic banter.
+def _normalise(text: str) -> str:
+    """Ignore spelling differences caused by punctuation, case or spacing.
 
     Args:
-        message: Non-empty text from the AI task.
-        cheeky: Whether the user wants a short, playful nudge.
+        text: Reminder text to compare.
 
     Returns:
-        Whether to use the generated text in place of the draft.
+        Lowercase letters and numbers only.
     """
-    if STREAK_CLAIM.search(message):
-        return False
+    return "".join(char for char in text.casefold() if char.isalnum())
 
-    return not cheeky or (
-        len(message) <= MAX_NUDGE_LENGTH
-        and len(re.findall(r"[.!?]+(?:\s|$)", message)) <= MAX_NUDGE_SENTENCES
-        and not UNSUITABLE_COPY.search(message)
-    )
+
+def select_nudge(
+    message: str,
+    config: HabitConfig,
+    *,
+    cheeky: bool,
+    final: bool,
+) -> str | None:
+    """Select the first fresh, usable suggestion in the model's preferred order.
+
+    Args:
+        message: The AI task's plain text response.
+        config: Habit with its named quantities and recent lines.
+        cheeky: Whether the model was asked for several playful alternatives.
+        final: Whether the reminder is only for logging before midnight.
+
+    Returns:
+        A single nudge or None to use the plain reminder.
+    """
+    if not cheeky:
+        return None if STREAK_CLAIM.search(message) else message
+
+    quantities = set(re.findall(r"\b\d+\w*", config.name.casefold()))
+    previous = [_normalise(line) for line in config.recent_nudges]
+    for line in message.splitlines():
+        candidate = re.sub(r"^\s*(?:[1-3][.)]|[-•])\s+", "", line).strip(' "“”')
+        if (
+            not candidate
+            or len(candidate) > MAX_NUDGE_LENGTH
+            or len(re.findall(r"[.!?]+(?:\s|$)", candidate)) > MAX_NUDGE_SENTENCES
+            or STREAK_CLAIM.search(candidate)
+            or UNSUITABLE_COPY.search(candidate)
+            or not quantities.issuperset(re.findall(r"\b\d+\w*", candidate.casefold()))
+        ):
+            continue
+
+        if not final and "midnight" in candidate.casefold():
+            continue
+
+        if final and not (
+            re.search(r"\blog\b", candidate, re.IGNORECASE)
+            and "before midnight" in candidate.casefold()
+        ):
+            continue
+
+        normalised = _normalise(candidate)
+        if normalised and all(
+            SequenceMatcher(None, normalised, old).ratio() < REPEAT_SIMILARITY
+            for old in previous
+        ):
+            return candidate
+
+    return None
 
 
 def habit_notification(

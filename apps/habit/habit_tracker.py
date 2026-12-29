@@ -23,7 +23,12 @@ from .context import (
     parse_context_end_triggers,
     should_coalesce,
 )
-from .messages import CHEEKY_INSTRUCTIONS, cheeky_draft, habit_notification, usable_nudge
+from .messages import (
+    CHEEKY_INSTRUCTIONS,
+    cheeky_context,
+    habit_notification,
+    select_nudge,
+)
 from .models import (
     LOGICAL_DAY_BOUNDARY_HOUR,
     MAX_DURATION_MINUTES,
@@ -32,6 +37,7 @@ from .models import (
     MAX_MOOD_NOTE_LENGTH,
     MAX_MOOD_REQUEST_IDS,
     MAX_NAME_LENGTH,
+    MAX_RECENT_NUDGES,
     MAX_TEMPLATE_LENGTH,
     MIN_MOOD_CONTEXT_AWAY_THRESHOLD,
     MOOD_EDIT_WINDOW_DAYS,
@@ -418,6 +424,18 @@ class HabitTracker(hass.Hass):
         key: str,
         payload: str,
     ) -> None:
+        """Apply a habit command and reconcile dependent state and timers.
+
+        Args:
+            user: Habit owner.
+            slot: Stable slot addressed by MQTT.
+            key: Setting or command name.
+            payload: Requested value.
+
+        Raises:
+            KeyError: The user, slot or command is unknown.
+            ValueError: The requested value or resulting configuration is invalid.
+        """
         data = self.store.data.users[user]
         config = data.habits[slot]
         old_name = config.name
@@ -491,9 +509,12 @@ class HabitTracker(hass.Hass):
             for field_name, previous in snapshot.items():
                 setattr(config, field_name, previous)
             raise
+
         counts_changed = config.name != old_name or config.habit_type is not old_type
         if counts_changed:
+            config.recent_nudges.clear()
             self._clear_pending(user, slot)
+
         if key in {"name", "requirement_template"} and config.configured:
             self._evaluate_requirement(user, slot)
         if (
@@ -1975,28 +1996,7 @@ class HabitTracker(hass.Hass):
         self.store.save()
         self._publish_next_reminder(user, slot)
 
-        cheeky = self._user_config(user).get("cheeky_habit_reminders") is True
-        message = (
-            cheeky_draft(config, now.date(), reminder_index)
-            if cheeky
-            else self._fallback_message(config)
-        )
-        if config.ai_enabled:
-            message = self._ai_message(user, config, message, cheeky=cheeky) or message
-
-            if (
-                self._aware_now().date() != now.date()
-                or self._habit_status(user, slot) != "due"
-            ):
-                return
-
-        self.log(
-            "Sending habit reminder for %s slot %s (attempt %s)",
-            user,
-            slot,
-            reminder_index,
-        )
-        self._notify_habit(user, slot, config, message)
+        self._notify_habit(user, config, now=now, attempt=reminder_index)
 
     def _send_end_of_day_reminder(self, user: str, slot: int) -> None:
         """Send the opt-in final check independently of the regular reminder chain.
@@ -2010,7 +2010,8 @@ class HabitTracker(hass.Hass):
 
         data = self.store.data.users[user]
         config = data.habits.get(slot)
-        today = self._aware_now().date().isoformat()
+        now = self._aware_now()
+        today = now.date().isoformat()
         if (
             config is None
             or not config.configured
@@ -2026,38 +2027,50 @@ class HabitTracker(hass.Hass):
         data.end_of_day_reminder_sent_days[slot] = today
         self.store.save()
 
-        now = self._aware_now()
-        message = (
-            cheeky_draft(config, now.date(), attempt=None)
-            if self._user_config(user).get("cheeky_habit_reminders") is True
-            else f"If you've already done {config.name}, log it before midnight."
-        )
-        self.log("Sending end-of-day habit reminder for %s slot %s", user, slot)
+        self._notify_habit(user, config, now=now, attempt=None)
+
+    def _notify_habit(
+        self,
+        user: str,
+        config: HabitConfig,
+        *,
+        now: datetime,
+        attempt: int | None,
+    ) -> None:
+        """Generate and send one due reminder with the current streak risk.
+
+        Args:
+            user: Notification recipient.
+            config: Habit settings and recent copy for this slot.
+            now: Local time the timer fired.
+            attempt: Scheduled reminder number, or None for the final check.
+        """
+        slot = config.slot
+        user_config = self._user_config(user)
+        cheeky = user_config.get("cheeky_habit_reminders") is True
         midnight = datetime.combine(
             now.date() + timedelta(days=1),
             time(),
             tzinfo=now.tzinfo,
         )
-        self._notify_habit(user, slot, config, message, expires_at=midnight)
+        generated = None
+        if config.ai_enabled and (cheeky or attempt is not None):
+            generated = self._ai_message(
+                user,
+                config,
+                attempt=attempt,
+                cheeky=cheeky,
+                midnight=midnight,
+            )
 
-    def _notify_habit(
-        self,
-        user: str,
-        slot: int,
-        config: HabitConfig,
-        message: str,
-        *,
-        expires_at: datetime | None = None,
-    ) -> None:
-        """Send a habit notification with the current risk and completion action.
+        if self._aware_now() >= midnight or self._habit_status(user, slot) != "due":
+            return
 
-        Args:
-            user: Notification recipient.
-            slot: Habit slot used by the phone action.
-            config: Habit settings for the action and title.
-            message: Nudge without any streak information.
-            expires_at: Optional local countdown deadline.
-        """
+        message = generated or (
+            f"If you've already done {config.name}, log it before midnight."
+            if attempt is None
+            else self._fallback_message(config)
+        )
         action = (
             f"MARK_HABIT_AS_COMPLETE__{user.upper()}__{slot}"
             if config.habit_type is HabitType.BINARY
@@ -2065,27 +2078,32 @@ class HabitTracker(hass.Hass):
         )
         stats = calculate_streak(
             self.store.data.users[user].completions.get(slot, {}),
-            today=self._aware_now().date(),
+            today=now.date(),
             min_days_per_week=config.streak_min_days_per_week,
             not_required_days=self.store.data.users[user].not_required_days.get(slot),
         )
         title, message = habit_notification(config, stats, message)
 
-        user_config = self._user_config(user)
         expiry_variables: dict[str, int | bool] = {}
-        if expires_at is not None:
+        if attempt is None:
             expiry_variables = {
                 "timeout": max(
                     1,
-                    int(expires_at.timestamp()) - int(self._aware_now().timestamp()),
+                    int(midnight.timestamp()) - int(self._aware_now().timestamp()),
                 ),
                 "chronometer": True,
-                "when": int(expires_at.timestamp()),
+                "when": int(midnight.timestamp()),
                 "when_relative": False,
             }
 
+        self.log(
+            "Sending habit reminder for %s slot %s (attempt %s)",
+            user,
+            slot,
+            attempt or "end of day",
+        )
         try:
-            self.call_service(
+            result = self.call_service(
                 "script/turn_on",
                 entity_id=user_config["notify_script"],
                 variables={
@@ -2116,6 +2134,16 @@ class HabitTracker(hass.Hass):
                 slot,
                 error,
             )
+            return
+
+        if _service_result(result) is None:
+            self.error("Habit reminder unconfirmed for %s slot %s", user, slot)
+            return
+
+        if cheeky and generated:
+            config.recent_nudges.append(generated)
+            del config.recent_nudges[:-MAX_RECENT_NUDGES]
+            self.store.save()
 
     def _send_mood_reminder(
         self,
@@ -2278,24 +2306,31 @@ class HabitTracker(hass.Hass):
         self,
         user: str,
         config: HabitConfig,
-        draft: str,
         *,
+        attempt: int | None,
         cheeky: bool,
+        midnight: datetime,
     ) -> str | None:
-        """Generate a nudge, keeping personal context out of the joke.
+        """Generate a fresh nudge while reserving time for delivery before midnight.
 
         Args:
             user: Owner of the habit.
             config: Habit being prompted.
-            draft: Suggested wording for a playful reminder.
+            attempt: One-based reminder index, or None for the final check.
             cheeky: Whether to use the playful voice.
+            midnight: Local cutoff for this reminder.
 
         Returns:
-            A usable line or None to keep the draft.
+            A usable line or None to send the plain fallback.
         """
+        now = self._aware_now()
+        remaining = int(midnight.timestamp() - now.timestamp()) - 3
+        if remaining <= 0:
+            return None
+
         if cheeky:
-            instructions = CHEEKY_INSTRUCTIONS.format(draft=draft)
-            context = f"- Habit name: {config.name}\n- Habit type: {config.habit_type}"
+            instructions = CHEEKY_INSTRUCTIONS
+            context = cheeky_context(config, attempt=attempt)
         else:
             instructions = AI_INSTRUCTIONS
             context = self._ai_context(user, config)
@@ -2305,9 +2340,18 @@ class HabitTracker(hass.Hass):
             instructions=instructions,
             context=context,
             kind="habit",
+            timeout_seconds=min(remaining, 45),
         )
 
-        return message if message and usable_nudge(message, cheeky=cheeky) else None
+        if not message:
+            return None
+
+        return select_nudge(
+            message,
+            config,
+            cheeky=cheeky,
+            final=attempt is None,
+        )
 
     def _ai_mood_message(self, user: str) -> str | None:
         return self._generate_ai_message(
@@ -2372,7 +2416,20 @@ class HabitTracker(hass.Hass):
         instructions: str,
         context: str,
         kind: str,
+        timeout_seconds: int = 180,
     ) -> str | None:
+        """Request reminder text from Home Assistant's configured AI task.
+
+        Args:
+            task_name: Task identifier for Home Assistant.
+            instructions: Writing and output requirements.
+            context: Input specific to this reminder.
+            kind: Reminder type for diagnostics.
+            timeout_seconds: Maximum wait for the service response.
+
+        Returns:
+            Generated text or None if the service fails or returns no text.
+        """
         try:
             # Pass entity_id inside service_data — AppDaemon's top-level entity_id
             # kwarg is moved into target and HA rejects that shape for ai_task.
@@ -2384,19 +2441,17 @@ class HabitTracker(hass.Hass):
                     "instructions": f"{instructions}\n\nContext:\n{context}",
                 },
                 return_response=True,
-                hass_timeout=180,
-                timeout=180,
+                hass_timeout=timeout_seconds,
+                timeout=timeout_seconds,
             )
         except Exception as error:
             self.error("AI %s reminder failed: %s", kind, error)
             return None
+
         message = _ai_response_text(response)
         if message is None:
-            self.error(
-                "AI %s reminder returned no usable text (response=%r)",
-                kind,
-                response,
-            )
+            self.error("AI %s reminder returned no usable text", kind)
+
         return message
 
     def _ai_context(self, user: str, config: HabitConfig) -> str:
