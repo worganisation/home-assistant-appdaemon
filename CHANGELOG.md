@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.44.0 (2026-12-29)
+
+### Features
+
+- Generate original habit reminders with Qwen
+  ([#386](https://github.com/worganisation/home-assistant-appdaemon/pull/386),
+  [`68ca9bd`](https://github.com/worganisation/home-assistant-appdaemon/commit/68ca9bd87a28583f2d0a099d8c3eaecb004f6eeb))
+
+
 ## v0.43.0 (2026-12-29)
 
 ### Chores
