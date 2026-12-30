@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.45.1 (2026-12-30)
+
+### Bug Fixes
+
+- Retry rejected habit reminders and keep fallbacks playful
+  ([#389](https://github.com/worganisation/home-assistant-appdaemon/pull/389),
+  [`2e8b674`](https://github.com/worganisation/home-assistant-appdaemon/commit/2e8b674176e15d8639c709120f932fc885d62acc))
+
+
 ## v0.45.0 (2026-12-30)
 
 ### Features
