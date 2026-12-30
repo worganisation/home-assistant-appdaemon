@@ -2807,8 +2807,10 @@ class HabitTracker(hass.Hass):
         Returns:
             A usable line or None to send the fallback.
         """
-        now = self._aware_now()
-        deadline = min(now.timestamp() + 45, midnight.timestamp() - 3)
+        start = self._aware_now().timestamp()
+        deadline = min(start + 45, midnight.timestamp() - 3)
+        if deadline - start < 1:
+            return None
 
         if cheeky:
             instructions = CHEEKY_INSTRUCTIONS
@@ -2818,7 +2820,7 @@ class HabitTracker(hass.Hass):
             context = self._ai_context(user, config)
 
         for generation in (1, 2):
-            remaining = int(deadline - now.timestamp())
+            remaining = int(deadline - self._aware_now().timestamp())
             if remaining <= 0:
                 return None
 
@@ -2855,7 +2857,6 @@ class HabitTracker(hass.Hass):
                 "Fix these problems from the first batch: "
                 + "; ".join(dict.fromkeys(rejected))
             )
-            now = self._aware_now()
 
         return None
 
