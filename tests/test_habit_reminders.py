@@ -188,44 +188,69 @@ class HabitNotificationTest(unittest.TestCase):
         self.assertEqual(self.habit.recent_nudges, [*history[1:], nudge])
 
     def test_water_target_survives_while_invented_progress_is_filtered(self) -> None:
-        """Select the named quantity over invented progress or an unrelated target."""
+        """Retry a rejected batch and keep the named quantity on the second pass."""
         self.habit.streak_min_days_per_week = 5
         self.habit.name = "Drink 1L of Water"
+        self.habit.recent_nudges = ["Drink up, the tap is getting bored."]
         nudge = "How's that 1L of water coming along?"
         self.tracker.call_service.side_effect = [
+            {
+                "data": "Drink up! The tap is getting bored.\n"
+                "Save your streak!\nDrink 3L by teatime.",
+            },
             {"data": f"1. Just 10% left!\n2. Drink 2L of water.\n3. {nudge}"},
             {"success": True},
         ]
 
         self.tracker._send_reminder("will", 1, 1)
 
-        payload = self.tracker.call_service.call_args.kwargs["variables"]
+        first, retry, sent = self.tracker.call_service.call_args_list
+        feedback = (
+            "too similar to a recent reminder; streak claim; number outside the task"
+        )
+        self.assertIn(feedback, retry.kwargs["service_data"]["instructions"])
+        self.assertIn(
+            first.kwargs["service_data"]["instructions"],
+            retry.kwargs["service_data"]["instructions"],
+        )
+        self.assertEqual(
+            [call.args[1:] for call in self.tracker.log.call_args_list[:2]],
+            [
+                ("will", 1, 1, feedback),
+                ("will", 1, 2, "invented percentage; number outside the task"),
+            ],
+        )
+
+        payload = sent.kwargs["variables"]
         self.assertEqual(payload["title"], self.habit.name)
         self.assertEqual(payload["message"], nudge)
-        self.assertEqual(self.habit.recent_nudges, [nudge])
+        self.assertEqual(
+            self.habit.recent_nudges,
+            ["Drink up, the tap is getting bored.", nudge],
+        )
 
-    def test_weekly_grace_keeps_fallback_plain_on_invalid_copy(self) -> None:
-        """A safe Wednesday gets a plain reminder on bad advice or service errors."""
+    def test_weekly_grace_keeps_fallback_playful_on_invalid_copy(self) -> None:
+        """Rejected retries and service errors get one playful nudge with no warning."""
         self.habit.streak_min_days_per_week = 5
         self.habit.repeat_count = 2
         self.tracker.call_service.side_effect = [
             {"data": "Don't lose that streak!"},
-            {"success": True},
             {"data": "It's time for your skin care habit."},
             {"success": True},
             TimeoutError,
             {"success": True},
         ]
 
-        for index in range(1, 4):
-            self.tracker._send_reminder("will", 1, index)
+        self.tracker._send_reminder("will", 1, 1)
+        self.tracker._send_reminder("will", 1, 2)
 
-            payload = self.tracker.call_service.call_args.kwargs["variables"]
-            self.assertEqual(payload["title"], self.habit.name)
-            self.assertEqual(
-                payload["message"],
-                "Don't forget to mark Skin Care as complete!",
-            )
+        _, _, first, _, repeat = self.tracker.call_service.call_args_list
+        for sent, expected in (
+            (first, "Go on, get it done while I'm still asking nicely."),
+            (repeat, "Fancy doing this before I make a career out of asking?"),
+        ):
+            self.assertEqual(sent.kwargs["variables"]["title"], self.habit.name)
+            self.assertEqual(sent.kwargs["variables"]["message"], expected)
 
     def test_countable_repeats_keep_risk_on_failure_or_with_ai_off(self) -> None:
         """The deterministic warning and increment action survive missing AI text."""
@@ -283,7 +308,7 @@ class HabitNotificationTest(unittest.TestCase):
             self.assertTrue(payload["chronometer"])
 
     def test_slow_final_check_expires_at_midnight(self) -> None:
-        """A response crossing the deadline cannot prompt for the following day."""
+        """A retry shares the midnight budget and cannot prompt the following day."""
         self.tracker.datetime.return_value = self.now.replace(
             hour=23,
             minute=59,
@@ -291,7 +316,7 @@ class HabitNotificationTest(unittest.TestCase):
         )
 
         def late_reply(*_args: object, **_kwargs: object) -> dict[str, str]:
-            """Advance the local clock past midnight during the AI call.
+            """Reject the first batch and advance past midnight on the retry.
 
             Args:
                 _args: Service name.
@@ -300,18 +325,27 @@ class HabitNotificationTest(unittest.TestCase):
             Returns:
                 A delayed AI task response.
             """
-            self.tracker.datetime.return_value += timedelta(seconds=11)
+            if self.tracker.call_service.call_count == 1:
+                self.tracker.datetime.return_value += timedelta(seconds=4)
+                return {"data": "Go wash your face."}
+
+            self.tracker.datetime.return_value += timedelta(seconds=7)
             return {"data": "Done? Log it before midnight."}
 
         self.tracker.call_service.side_effect = late_reply
         self.tracker._send_end_of_day_reminder("will", 1)
 
-        self.tracker.call_service.assert_called_once()
-        self.assertEqual(self.tracker.call_service.call_args.kwargs["timeout"], 7)
+        first, retry = self.tracker.call_service.call_args_list
+        self.assertEqual(first.kwargs["timeout"], 7)
+        self.assertEqual(retry.kwargs["timeout"], 3)
+        self.assertIn(
+            "missing 'log' or 'before midnight'",
+            retry.kwargs["service_data"]["instructions"],
+        )
         self.assertEqual(self.data.end_of_day_reminder_sent_days[1], "2026-12-30")
 
     def test_last_seconds_leave_time_to_deliver_the_final_check(self) -> None:
-        """With no generation budget, send the plain logging cue and real warning."""
+        """With no generation budget, send the local logging cue and real warning."""
         self.tracker.datetime.return_value = self.now.replace(
             hour=23,
             minute=59,
@@ -326,6 +360,6 @@ class HabitNotificationTest(unittest.TestCase):
         self.assertEqual(payload["timeout"], 2)
         self.assertEqual(
             payload["message"],
-            "If you've already done Skin Care, log it before midnight. "
+            "Already done? Log it before midnight so I can clock off. "
             "Miss today and you lose your 2-day streak!",
         )

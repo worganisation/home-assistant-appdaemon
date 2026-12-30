@@ -2198,10 +2198,10 @@ class HabitTracker(hass.Hass):
         ):
             return
 
-        message = generated or (
-            f"If you've already done {config.name}, log it before midnight."
-            if attempt is None
-            else self._fallback_message(config)
+        message = generated or self._fallback_message(
+            config,
+            attempt=attempt,
+            cheeky=cheeky,
         )
         notice = HabitNotice(
             day=now.date().isoformat(),
@@ -2211,10 +2211,11 @@ class HabitTracker(hass.Hass):
             event=situation.event,
         )
         self.log(
-            "Sending habit reminder for %s slot %s (attempt %s)",
+            "Sending habit reminder for %s slot %s (attempt %s, %s)",
             user,
             slot,
             attempt or "end of day",
+            "AI" if generated else "fallback",
         )
         if not self._send_habit_card(user, config, notice):
             return
@@ -2793,7 +2794,7 @@ class HabitTracker(hass.Hass):
         midnight: datetime,
         cue: str,
     ) -> str | None:
-        """Generate a fresh nudge while reserving time for delivery before midnight.
+        """Retry rejected playful copy once within the original delivery budget.
 
         Args:
             user: Owner of the habit.
@@ -2804,11 +2805,11 @@ class HabitTracker(hass.Hass):
             cue: Verified situational detail for playful copy.
 
         Returns:
-            A usable line or None to send the plain fallback.
+            A usable line or None to send the fallback.
         """
-        now = self._aware_now()
-        remaining = int(midnight.timestamp() - now.timestamp()) - 3
-        if remaining <= 0:
+        start = self._aware_now().timestamp()
+        deadline = min(start + 45, midnight.timestamp() - 3)
+        if deadline - start < 1:
             return None
 
         if cheeky:
@@ -2818,23 +2819,46 @@ class HabitTracker(hass.Hass):
             instructions = AI_INSTRUCTIONS
             context = self._ai_context(user, config)
 
-        message = self._generate_ai_message(
-            task_name=(f"habit reminder {user}_habit_{config.habit_type}_{config.slot}"),
-            instructions=instructions,
-            context=context,
-            kind="habit",
-            timeout_seconds=min(remaining, 45),
-        )
+        for generation in (1, 2):
+            remaining = int(deadline - self._aware_now().timestamp())
+            if remaining <= 0:
+                return None
 
-        if not message:
-            return None
+            message = self._generate_ai_message(
+                task_name=f"habit reminder {user}_habit_{config.habit_type}_{config.slot}",
+                instructions=instructions,
+                context=context,
+                kind="habit",
+                timeout_seconds=remaining,
+            )
+            if not message:
+                return None
 
-        return select_nudge(
-            message,
-            config,
-            cheeky=cheeky,
-            final=attempt is None,
-        )
+            selected, rejected = select_nudge(
+                message,
+                config,
+                cheeky=cheeky,
+                final=attempt is None,
+            )
+            if rejected:
+                self.log(
+                    "Rejected habit suggestions for %s slot %s (generation %s): %s",
+                    user,
+                    config.slot,
+                    generation,
+                    "; ".join(rejected),
+                )
+
+            if selected or not cheeky or generation > 1:
+                return selected
+
+            context += (
+                "\nWrite three completely different punchlines. "
+                "Fix these problems from the first batch: "
+                + "; ".join(dict.fromkeys(rejected))
+            )
+
+        return None
 
     def _ai_mood_message(self, user: str) -> str | None:
         return self._generate_ai_message(
@@ -3638,9 +3662,37 @@ class HabitTracker(hass.Hass):
         return f"{condition}, {temperature}°C"
 
     @staticmethod
-    def _fallback_message(config: HabitConfig) -> str:
+    def _fallback_message(
+        config: HabitConfig,
+        *,
+        attempt: int | None,
+        cheeky: bool,
+    ) -> str:
+        """Match the fallback to the user's voice and the purpose of the nudge.
+
+        Args:
+            config: Habit named in the notification title.
+            attempt: One-based reminder index, or None for the final logging check.
+            cheeky: Whether the recipient opted into playful reminders.
+
+        Returns:
+            A local reminder that also works when the AI service is offline.
+        """
+        if attempt is None:
+            if cheeky:
+                return "Already done? Log it before midnight so I can clock off."
+
+            return f"If you've already done {config.name}, log it before midnight."
+
+        if cheeky:
+            if attempt == 1:
+                return "Go on, get it done while I'm still asking nicely."
+
+            return "Fancy doing this before I make a career out of asking?"
+
         if config.habit_type is HabitType.BINARY:
             return f"Don't forget to mark {config.name} as complete!"
+
         return f"Don't forget to track {config.name}!"
 
     def _handle_notification_action(  # noqa: C901, PLR0911, PLR0912
