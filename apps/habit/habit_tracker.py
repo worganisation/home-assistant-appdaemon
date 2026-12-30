@@ -8,6 +8,7 @@ import json
 import re
 import uuid
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Final, cast
@@ -44,9 +45,12 @@ from .models import (
     MOOD_OPTIONS,
     CompletionMode,
     HabitConfig,
+    HabitNotice,
     HabitType,
     MoodCheckIn,
+    NoticeMode,
     PendingReminder,
+    StreakStats,
     TemplateProgress,
     UnsupportedSchemaVersionError,
     UserData,
@@ -58,10 +62,20 @@ from .models import (
 )
 from .mqtt import HabitMqtt, MqttSettings
 from .reminders import (
+    END_OF_DAY_REMINDER_TIME,
     ReminderManager,
     end_of_day_reminder_fire_at,
     repeat_fits_before_logical_day_end,
     repeat_fits_before_midnight,
+)
+from .snoozes import (
+    HOME,
+    HOT_CELSIUS,
+    INVALID_PRESENCE,
+    SNOOZE,
+    Playback,
+    Situation,
+    notice_choices,
 )
 from .store import HabitStore
 from .templates import TemplateWatcher, coerce_truthy, extract_candidate_entities
@@ -233,6 +247,7 @@ class HabitTracker(hass.Hass):
         ] = {}
         self._mood_editor: dict[str, dict[str, str]] = {}
         self._mood_editor_ids: dict[str, dict[str, str]] = {}
+        self._arrivals: dict[str, datetime] = {}
         self._calendar_scheduled: set[str] = set()
         self._context_timers: dict[str, str] = {}
         self._pending_context: dict[str, dict[str, object]] = {}
@@ -276,6 +291,14 @@ class HabitTracker(hass.Hass):
                 str(self._user_config(user)["at_work_entity"]),
                 user=user,
             )
+            if player := self._user_config(user).get("habit_episode_entity"):
+                self.listen_state(
+                    self._playback_changed,
+                    player,
+                    attribute="all",
+                    user=user,
+                )
+
             receptive_entity = self._user_config(user).get("mood_receptive_entity")
             if isinstance(receptive_entity, str) and receptive_entity:
                 self.listen_state(
@@ -512,6 +535,7 @@ class HabitTracker(hass.Hass):
 
         counts_changed = config.name != old_name or config.habit_type is not old_type
         if counts_changed:
+            self._discard_notice(user, slot)
             config.recent_nudges.clear()
             self._clear_pending(user, slot)
 
@@ -849,6 +873,13 @@ class HabitTracker(hass.Hass):
         self._publish_mood_state(user)
 
     def _set_completion(self, user: str, slot: int, count: int) -> None:
+        """Record today's count and reconcile all reminder and completion timers.
+
+        Args:
+            user: Habit owner.
+            slot: Habit number.
+            count: Today's new completion count.
+        """
         day = self.datetime().date().isoformat()
         values = self.store.data.users[user].completions.setdefault(slot, {})
         if count:
@@ -858,6 +889,7 @@ class HabitTracker(hass.Hass):
         data = self.store.data.users[user]
         config = data.habits[slot]
         if count:
+            self._discard_notice(user, slot)
             self._clear_pending(user, slot)
             self.reminders.cancel_end_of_day(user, slot)
         elif config.configured and self._is_required_today(user, slot):
@@ -1217,14 +1249,31 @@ class HabitTracker(hass.Hass):
             self._publish_mood_next_reminder(user)
 
     def _restore_habit_reminders(self, user: str, data: UserData) -> bool:
+        """Restore timed and event-based reminders for the current local day.
+
+        Args:
+            user: Habit owner.
+            data: The user's persisted reminders.
+
+        Returns:
+            Whether the restored state needs saving.
+        """
         changed = False
+        now = self._aware_now()
         for slot, config in list(data.habits.items()):
-            pending = data.pending_reminders.get(slot)
+            notice = data.habit_notices.get(slot)
+            if notice and notice.day != now.date().isoformat():
+                self._discard_notice(user, slot)
+                data.pending_reminders.pop(slot, None)
+                changed = True
+
             self._evaluate_requirement(user, slot, manage_reminders=False)
+            pending = data.pending_reminders.get(slot)
             if (
                 not config.configured
                 or self._is_complete_today(user, slot)
                 or not self._is_required_today(user, slot)
+                or self._quiet_today(user, slot)
             ):
                 self.reminders.cancel_end_of_day(user, slot)
                 if pending is not None:
@@ -1232,11 +1281,21 @@ class HabitTracker(hass.Hass):
                     changed = True
                 continue
             self._schedule_end_of_day_reminder(user, config)
+            if self._final_replaces_snooze(user, config):
+                self._clear_pending(user, slot)
+                changed = True
+                continue
+
+            if pending is None and slot in data.habit_notices:
+                continue
+
             if pending is None:
                 self._seed_next_reminder(user, config, requirement_checked=True)
                 changed = True
                 continue
             self._arm_pending(user, slot, pending)
+
+        self._resume_waiting(user)
         return changed
 
     def _schedule_end_of_day_reminder(
@@ -1244,11 +1303,17 @@ class HabitTracker(hass.Hass):
         user: str,
         config: HabitConfig,
     ) -> None:
-        """Arm today's opt-in 23:55 reminder independently of the repeat chain."""
+        """Arm today's opt-in 23:55 reminder independently of the repeat chain.
+
+        Args:
+            user: Habit owner.
+            config: Habit settings for the final check.
+        """
         if (
             not self.reminders_enabled
             or not config.configured
             or not config.end_of_day_reminder_enabled
+            or self._quiet_today(user, config.slot)
             or self._is_complete_today(user, config.slot)
             or not self._is_required_today(user, config.slot)
         ):
@@ -1294,8 +1359,20 @@ class HabitTracker(hass.Hass):
         force: bool = False,
         requirement_checked: bool = False,
     ) -> None:
+        """Schedule the initial reminder unless today's phone choice supersedes it.
+
+        Args:
+            user: Habit owner.
+            config: Habit to schedule.
+            force: Replace the existing next reminder.
+            requirement_checked: Whether today's requirement is already evaluated.
+        """
         if not self.reminders_enabled or not config.configured:
             return
+
+        if self._quiet_today(user, config.slot):
+            return
+
         if not requirement_checked:
             self._evaluate_requirement(user, config.slot, manage_reminders=False)
         if self._is_complete_today(user, config.slot) or not self._is_required_today(
@@ -1305,8 +1382,11 @@ class HabitTracker(hass.Hass):
             self._clear_pending(user, config.slot)
             return
         data = self.store.data.users[user]
-        if not force and config.slot in data.pending_reminders:
+        if not force and (
+            config.slot in data.pending_reminders or config.slot in data.habit_notices
+        ):
             return
+
         now = self._aware_now()
         fire_at = datetime.combine(
             now.date(),
@@ -1352,9 +1432,22 @@ class HabitTracker(hass.Hass):
         self._publish_mood_next_reminder(user)
 
     def _override_next_reminder(self, user: str, slot: int, payload: str) -> None:
+        """Apply an explicit dashboard edit to a reminder.
+
+        Args:
+            user: Habit owner.
+            slot: Habit number.
+            payload: Absolute reminder time or an empty value to cancel.
+
+        Raises:
+            ValueError: The time is invalid or the habit isn't due.
+        """
         data = self.store.data.users[user]
         config = data.habits[slot]
         if not payload.strip() or payload.strip() == "None":
+            if not self._quiet_today(user, slot):
+                self._discard_notice(user, slot)
+
             self._clear_pending(user, slot)
             self.store.save()
             self._publish_next_reminder(user, slot)
@@ -1386,8 +1479,10 @@ class HabitTracker(hass.Hass):
                 next_index=pending.next_index,
                 final_index=pending.final_index,
             )
+        self._discard_notice(user, slot)
         data.pending_reminders[slot] = pending
         self._arm_pending(user, slot, pending)
+        self._schedule_end_of_day_reminder(user, config)
         self.store.save()
         self._publish_next_reminder(user, slot)
 
@@ -1649,7 +1744,16 @@ class HabitTracker(hass.Hass):
         *,
         manage_reminders: bool = True,
     ) -> bool:
-        """Persist today's applicability and reconcile its dependent work."""
+        """Persist today's applicability and reconcile its dependent work.
+
+        Args:
+            user: Habit owner.
+            slot: Habit number.
+            manage_reminders: Arm due timers when the habit becomes required.
+
+        Returns:
+            Whether the habit is required today.
+        """
         data = self.store.data.users[user]
         config = data.habits.get(slot)
         if config is None or not config.configured:
@@ -1686,6 +1790,9 @@ class HabitTracker(hass.Hass):
                 self._schedule_end_of_day_reminder(user, config)
         else:
             skipped.add(today)
+            if not self._quiet_today(user, slot):
+                self._discard_notice(user, slot)
+
             self._clear_pending(user, slot)
             self.reminders.cancel_end_of_day(user, slot)
             self.templates.cancel_duration(user, slot)
@@ -1908,7 +2015,12 @@ class HabitTracker(hass.Hass):
             raise RuntimeError("AppDaemon local timezone is unavailable")
         return timezone
 
-    def _reminder_callback(self, kwargs: dict[str, Any]) -> None:
+    def _reminder_callback(self, kwargs: dict[str, str | int]) -> None:
+        """Dispatch current timers and discard callbacks superseded by a snooze.
+
+        Args:
+            kwargs: Scheduled user, slot, due time and repeat metadata.
+        """
         user = str(kwargs["user"])
         if kwargs.get("kind") == "mood":
             self.reminders.release_mood(user)
@@ -1928,17 +2040,19 @@ class HabitTracker(hass.Hass):
             self.reminders.release_end_of_day(user, slot)
             self._send_end_of_day_reminder(user, slot)
             return
+        pending = self.store.data.users[user].pending_reminders.get(slot)
+        if (
+            pending is None
+            or self._parse_fire_at(pending.fire_at).isoformat() != kwargs["scheduled_for"]
+        ):
+            return
+
         self.reminders.release(user, slot)
         self._send_reminder(
             user,
             slot,
-            int(kwargs["reminder_index"]),
-            final_index=int(
-                kwargs.get(
-                    "final_index",
-                    self.store.data.users[user].habits[slot].repeat_count + 1,
-                ),
-            ),
+            pending.next_index,
+            final_index=pending.final_index,
         )
 
     def _send_reminder(
@@ -1965,6 +2079,8 @@ class HabitTracker(hass.Hass):
         if (
             config is None
             or not config.configured
+            or self._quiet_today(user, slot)
+            or self._final_replaces_snooze(user, config)
             or not self._evaluate_requirement(user, slot)
             or self._is_complete_today(user, slot)
         ):
@@ -2016,6 +2132,7 @@ class HabitTracker(hass.Hass):
             config is None
             or not config.configured
             or not config.end_of_day_reminder_enabled
+            or self._quiet_today(user, slot)
             or not self._evaluate_requirement(user, slot, manage_reminders=False)
             or self._is_complete_today(user, slot)
             or data.end_of_day_reminder_sent_days.get(slot) == today
@@ -2024,6 +2141,9 @@ class HabitTracker(hass.Hass):
 
         # Persist before notifying so a restart or configuration edit cannot
         # re-arm another final check after this one has fired.
+        if self._final_replaces_snooze(user, config):
+            self._clear_pending(user, slot)
+
         data.end_of_day_reminder_sent_days[slot] = today
         self.store.save()
 
@@ -2053,6 +2173,12 @@ class HabitTracker(hass.Hass):
             time(),
             tzinfo=now.tzinfo,
         )
+        smart = user_config.get("smart_habit_actions") is True
+        situation = (
+            self._situation(user)
+            if attempt is not None and (cheeky or smart)
+            else Situation()
+        )
         generated = None
         if config.ai_enabled and (cheeky or attempt is not None):
             generated = self._ai_message(
@@ -2061,9 +2187,15 @@ class HabitTracker(hass.Hass):
                 attempt=attempt,
                 cheeky=cheeky,
                 midnight=midnight,
+                cue=situation.cue,
             )
 
-        if self._aware_now() >= midnight or self._habit_status(user, slot) != "due":
+        if (
+            self._aware_now() >= midnight
+            or self._habit_status(user, slot) != "due"
+            or self._quiet_today(user, slot)
+            or (attempt is not None and self._final_replaces_snooze(user, config))
+        ):
             return
 
         message = generated or (
@@ -2071,60 +2203,117 @@ class HabitTracker(hass.Hass):
             if attempt is None
             else self._fallback_message(config)
         )
-        action = (
-            f"MARK_HABIT_AS_COMPLETE__{user.upper()}__{slot}"
-            if config.habit_type is HabitType.BINARY
-            else f"INCREMENT_HABIT__{user.upper()}__{slot}"
+        notice = HabitNotice(
+            day=now.date().isoformat(),
+            attempt=attempt or 0,
+            message=message,
+            token=uuid.uuid4().hex,
+            event=situation.event,
         )
-        stats = calculate_streak(
-            self.store.data.users[user].completions.get(slot, {}),
-            today=now.date(),
-            min_days_per_week=config.streak_min_days_per_week,
-            not_required_days=self.store.data.users[user].not_required_days.get(slot),
-        )
-        title, message = habit_notification(config, stats, message)
-
-        expiry_variables: dict[str, int | bool] = {}
-        if attempt is None:
-            expiry_variables = {
-                "timeout": max(
-                    1,
-                    int(midnight.timestamp()) - int(self._aware_now().timestamp()),
-                ),
-                "chronometer": True,
-                "when": int(midnight.timestamp()),
-                "when_relative": False,
-            }
-
         self.log(
             "Sending habit reminder for %s slot %s (attempt %s)",
             user,
             slot,
             attempt or "end of day",
         )
+        if not self._send_habit_card(user, config, notice):
+            return
+
+        if smart:
+            self.store.data.users[user].habit_notices[slot] = notice
+
+        if cheeky and generated:
+            config.recent_nudges.append(generated)
+            del config.recent_nudges[:-MAX_RECENT_NUDGES]
+
+        if smart or (cheeky and generated):
+            self.store.save()
+
+    def _send_habit_card(
+        self,
+        user: str,
+        config: HabitConfig,
+        notice: HabitNotice,
+        *,
+        menu: bool = False,
+    ) -> bool:
+        """Send a reminder or replace it in place with its action menu.
+
+        Args:
+            user: Habit owner.
+            config: Habit settings.
+            notice: Current reminder and phone controls.
+            menu: Whether to update an existing notification silently.
+
+        Returns:
+            Whether Home Assistant accepted the notification script call.
+        """
+        slot = config.slot
+        settings = self._user_config(user)
+        now = self._aware_now()
+        if notice.day != now.date().isoformat():
+            return False
+
+        message = notice.message
+        if notice.mode is NoticeMode.MORE:
+            message = "Remind me later or silence this habit until tomorrow?"
+        elif notice.mode is NoticeMode.CONFIRM:
+            message = "Silence all reminders for today? This won't mark it done."
+
+        title, message = habit_notification(
+            config,
+            self._habit_streak(user, config),
+            message,
+        )
+        smart = settings.get("smart_habit_actions") is True
+        if smart:
+            actions = [
+                {
+                    "action": f"HABIT__{user.upper()}__{slot}__{notice.token}__{choice}",
+                    "title": caption,
+                }
+                for choice, caption in notice_choices(config, notice, now).items()
+            ]
+        else:
+            binary = config.habit_type is HabitType.BINARY
+            verb = "MARK_HABIT_AS_COMPLETE" if binary else "INCREMENT_HABIT"
+            actions = [
+                {
+                    "action": f"{verb}__{user.upper()}__{slot}",
+                    "title": "Mark as Complete" if binary else "Increment",
+                },
+            ]
+
+        expiry: dict[str, int | bool] = {}
+        if smart or not notice.attempt:
+            midnight = datetime.combine(
+                now.date() + timedelta(days=1),
+                time(),
+                tzinfo=now.tzinfo,
+            )
+            expiry["timeout"] = max(1, int(midnight.timestamp()) - int(now.timestamp()))
+            if not notice.attempt:
+                expiry.update(
+                    chronometer=True,
+                    when=int(midnight.timestamp()),
+                    when_relative=False,
+                )
+
+        if menu:
+            expiry["alert_once"] = True
+
         try:
             result = self.call_service(
                 "script/turn_on",
-                entity_id=user_config["notify_script"],
+                entity_id=settings["notify_script"],
                 variables={
-                    **expiry_variables,
+                    **expiry,
                     "title": title,
                     "message": message,
                     "notification_id": f"{user}_habit_{slot}_reminder",
                     "mobile_notification_icon": "mdi:checkbox-marked-circle-outline",
-                    "url": user_config["dashboard_url"],
-                    "actions": json.dumps(
-                        [
-                            {
-                                "action": action,
-                                "title": (
-                                    "Mark as Complete"
-                                    if config.habit_type is HabitType.BINARY
-                                    else "Increment"
-                                ),
-                            },
-                        ],
-                    ),
+                    "url": settings["dashboard_url"],
+                    "actions": json.dumps(actions),
                 },
             )
         except Exception as error:
@@ -2134,16 +2323,308 @@ class HabitTracker(hass.Hass):
                 slot,
                 error,
             )
-            return
+            return False
 
         if _service_result(result) is None:
             self.error("Habit reminder unconfirmed for %s slot %s", user, slot)
+            return False
+
+        return True
+
+    def _discard_notice(self, user: str, slot: int) -> None:
+        """Invalidate this slot's actions and clear any visible notification.
+
+        Args:
+            user: Habit owner.
+            slot: Habit number.
+        """
+        notice = self.store.data.users[user].habit_notices.pop(slot, None)
+        if notice and notice.mode in {
+            NoticeMode.MAIN,
+            NoticeMode.MORE,
+            NoticeMode.CONFIRM,
+        }:
+            self._clear_notification(user, f"{user}_habit_{slot}_reminder")
+
+    def _final_replaces_snooze(self, user: str, config: HabitConfig) -> bool:
+        """Give the opt-in final check priority over a delayed snooze.
+
+        Args:
+            user: Habit owner.
+            config: Habit to check.
+
+        Returns:
+            Whether the deadline has passed for a snoozed reminder.
+        """
+        notice = self.store.data.users[user].habit_notices.get(config.slot)
+        return (
+            config.end_of_day_reminder_enabled
+            and notice is not None
+            and notice.mode in {NoticeMode.WAITING, NoticeMode.DELAYED}
+            and self._aware_now().time() >= END_OF_DAY_REMINDER_TIME
+        )
+
+    def _quiet_today(self, user: str, slot: int) -> bool:
+        """Check whether this slot's owner silenced it for the local day.
+
+        Args:
+            user: Habit owner.
+            slot: Habit number.
+
+        Returns:
+            Whether to suppress both regular and final reminders.
+        """
+        notice = self.store.data.users[user].habit_notices.get(slot)
+        return (
+            notice is not None
+            and notice.mode is NoticeMode.QUIET
+            and notice.day == self._aware_now().date().isoformat()
+        )
+
+    def _situation(self, user: str) -> Situation:
+        """Read a user's presence, personal TV session and local weather.
+
+        Args:
+            user: Owner of the reminder.
+
+        Returns:
+            Only the signals used for reminder text and buttons.
+        """
+        settings = self._user_config(user)
+        person = settings.get("person_entity")
+        if not person:
+            return Situation()
+
+        presence = self._state_value(person)
+        if presence != HOME:
+            return Situation(presence=str(presence))
+
+        player = settings.get("habit_episode_entity")
+        playback = Playback.from_state(
+            self.get_state(player, attribute="all") if player else None,
+        )
+        weather = self.get_state(settings["weather_entity"], attribute="all")
+        attrs = weather.get("attributes") if isinstance(weather, dict) else None
+        temperature = attrs.get("temperature") if isinstance(attrs, dict) else None
+        arrival = self._arrivals.get(user)
+
+        return Situation(
+            presence=HOME,
+            playback=playback,
+            arrived=arrival is not None
+            and self._aware_now() - arrival < timedelta(minutes=15),
+            hot=isinstance(weather, dict)
+            and weather.get("state") not in INVALID_STATES
+            and isinstance(attrs, dict)
+            and attrs.get("temperature_unit") == "°C"
+            and isinstance(temperature, int | float)
+            and temperature >= HOT_CELSIUS,
+        )
+
+    def _playback_changed(
+        self,
+        entity: str,
+        attribute: str,
+        old: object,
+        new: object,
+        **kwargs: object,
+    ) -> None:
+        """Resume episode waits on stop or autoplay, ignoring progress updates.
+
+        Args:
+            entity: Personal media player.
+            attribute: Full state listener attribute.
+            old: Previous player state.
+            new: Current player state.
+            **kwargs: Listener data containing the owner.
+        """
+        del entity, attribute
+        if Playback.from_state(old) != Playback.from_state(new):
+            self._resume_waiting(str(kwargs["user"]))
+
+    def _resume_waiting(self, user: str) -> None:
+        """Recheck saved waits on startup, selection and presence or TV changes.
+
+        Args:
+            user: Owner of the event subscriptions.
+        """
+        if not self.reminders_enabled:
             return
 
-        if cheeky and generated:
-            config.recent_nudges.append(generated)
-            del config.recent_nudges[:-MAX_RECENT_NUDGES]
+        data = self.store.data.users[user]
+        now = self._aware_now()
+        for slot, notice in data.habit_notices.items():
+            if (
+                notice.mode is not NoticeMode.WAITING
+                or notice.day != now.date().isoformat()
+                or not notice.event
+            ):
+                continue
+
+            settings = self._user_config(user)
+            if notice.event == HOME:
+                ready = self.get_state(settings["person_entity"]) == HOME
+            elif player := settings.get("habit_episode_entity"):
+                ready = Playback.from_state(
+                    self.get_state(player, attribute="all"),
+                ).finished(notice.event)
+            else:
+                continue
+
+            if ready:
+                self._schedule_snooze(user, data.habits[slot], notice, now)
+
+    def _schedule_snooze(
+        self,
+        user: str,
+        config: HabitConfig,
+        notice: HabitNotice,
+        fire_at: datetime,
+    ) -> None:
+        """Replace a repeat with the requested reminder at the same sass level.
+
+        Args:
+            user: Habit owner.
+            config: Habit to resume.
+            notice: The reminder being deferred.
+            fire_at: Requested local wake time.
+        """
+        if (
+            config.end_of_day_reminder_enabled
+            and fire_at.time() >= END_OF_DAY_REMINDER_TIME
+        ):
+            return
+
+        data = self.store.data.users[user]
+        notice.mode = NoticeMode.DELAYED
+        pending = PendingReminder(
+            fire_at=self._utc_isoformat(fire_at),
+            next_index=notice.attempt,
+            final_index=max(notice.attempt, config.repeat_count + 1),
+        )
+        data.pending_reminders[config.slot] = pending
+        self.store.save()
+        self._arm_pending(user, config.slot, pending)
+        self._publish_next_reminder(user, config.slot)
+
+    def _handle_habit_choice(
+        self,
+        user: str,
+        slot: int,
+        token: str,
+        choice: str,
+    ) -> None:
+        """Apply only the current notification's actions for a still-due habit.
+
+        Args:
+            user: Habit owner.
+            slot: Habit number.
+            token: Identifier of the displayed phone view.
+            choice: Selected button.
+        """
+        data = self.store.data.users.get(user)
+        if (
+            not self.reminders_enabled
+            or data is None
+            or self._user_config(user).get("smart_habit_actions") is not True
+        ):
+            return
+
+        config = data.habits.get(slot)
+        notice = data.habit_notices.get(slot)
+        now = self._aware_now()
+        if (
+            config is None
+            or not config.configured
+            or notice is None
+            or token != notice.token
+            or notice.day != now.date().isoformat()
+            or self._habit_status(user, slot) != "due"
+        ):
+            return
+
+        if choice not in notice_choices(config, notice, now):
+            if choice in {"delay", "more"} and notice.mode is NoticeMode.MAIN:
+                self._show_habit_menu(user, config, notice, NoticeMode.MAIN)
+            return
+
+        if choice == "done":
+            self._set_completion(user, slot, 1)
+        elif choice == "more":
+            self._show_habit_menu(user, config, notice, NoticeMode.MORE)
+        elif choice == "back":
+            self._show_habit_menu(user, config, notice, NoticeMode.MAIN)
+        elif choice == "quiet" and self._habit_streak(user, config).streak_at_risk:
+            self._show_habit_menu(user, config, notice, NoticeMode.CONFIRM)
+        elif choice == "delay":
+            self._schedule_snooze(user, config, notice, now + SNOOZE)
+            self._clear_notification(user, f"{user}_habit_{slot}_reminder")
+        else:
+            self._pause_habit(user, slot, notice, wait=choice == "wait")
+
+    def _pause_habit(
+        self,
+        user: str,
+        slot: int,
+        notice: HabitNotice,
+        *,
+        wait: bool,
+    ) -> None:
+        """Pause the repeat chain until an event or the end of the day.
+
+        Args:
+            user: Habit owner.
+            slot: Habit number.
+            notice: Current reminder.
+            wait: Wait for the selected event instead of silencing the whole day.
+        """
+        notice.mode = NoticeMode.WAITING if wait else NoticeMode.QUIET
+        self._clear_pending(user, slot)
+        if not wait:
+            self.reminders.cancel_end_of_day(user, slot)
+
+        self.store.save()
+        self._clear_notification(user, f"{user}_habit_{slot}_reminder")
+        if wait:
+            self._resume_waiting(user)
+
+    def _show_habit_menu(
+        self,
+        user: str,
+        config: HabitConfig,
+        notice: HabitNotice,
+        mode: NoticeMode,
+    ) -> None:
+        """Replace the tagged notification without generating another nudge.
+
+        Args:
+            user: Habit owner.
+            config: Settings for this slot.
+            notice: Current notification and its event target.
+            mode: Requested set of buttons.
+        """
+        updated = replace(notice, token=uuid.uuid4().hex, mode=mode)
+        if self._send_habit_card(user, config, updated, menu=True):
+            self.store.data.users[user].habit_notices[config.slot] = updated
             self.store.save()
+
+    def _habit_streak(self, user: str, config: HabitConfig) -> StreakStats:
+        """Compute the live risk for both reminders and quiet confirmations.
+
+        Args:
+            user: Habit owner.
+            config: The habit and its weekly goal.
+
+        Returns:
+            Streak statistics for the current local day.
+        """
+        data = self.store.data.users[user]
+        return calculate_streak(
+            data.completions.get(config.slot, {}),
+            today=self._aware_now().date(),
+            min_days_per_week=config.streak_min_days_per_week,
+            not_required_days=data.not_required_days.get(config.slot),
+        )
 
     def _send_mood_reminder(
         self,
@@ -2310,6 +2791,7 @@ class HabitTracker(hass.Hass):
         attempt: int | None,
         cheeky: bool,
         midnight: datetime,
+        cue: str,
     ) -> str | None:
         """Generate a fresh nudge while reserving time for delivery before midnight.
 
@@ -2319,6 +2801,7 @@ class HabitTracker(hass.Hass):
             attempt: One-based reminder index, or None for the final check.
             cheeky: Whether to use the playful voice.
             midnight: Local cutoff for this reminder.
+            cue: Verified situational detail for playful copy.
 
         Returns:
             A usable line or None to send the plain fallback.
@@ -2330,7 +2813,7 @@ class HabitTracker(hass.Hass):
 
         if cheeky:
             instructions = CHEEKY_INSTRUCTIONS
-            context = cheeky_context(config, attempt=attempt)
+            context = cheeky_context(config, attempt=attempt, cue=cue)
         else:
             instructions = AI_INSTRUCTIONS
             context = self._ai_context(user, config)
@@ -2611,13 +3094,23 @@ class HabitTracker(hass.Hass):
         attribute: str,
         old: object,
         new: object,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> None:
+        """Resume home snoozes and track substantial outings for mood prompts.
+
+        Args:
+            entity: Person entity.
+            attribute: Changed state attribute.
+            old: Previous presence.
+            new: Current presence.
+            **kwargs: Listener data containing the owner.
+        """
         del entity, attribute
         user = str(kwargs["user"])
         data = self.store.data.users[user]
         now = self._aware_now()
         if new != "home":
+            self._arrivals.pop(user, None)
             if old == "home" or data.mood_away_since is None:
                 data.mood_away_since = now.isoformat()
                 data.mood_away_saw_work = (
@@ -2628,6 +3121,10 @@ class HabitTracker(hass.Hass):
                 )
                 self.store.save()
             return
+        if isinstance(old, str) and old != HOME and old not in INVALID_PRESENCE:
+            self._arrivals[user] = now
+
+        self._resume_waiting(user)
         if old == "home" or data.mood_away_since is None:
             return
         away_since = datetime.fromisoformat(data.mood_away_since)
@@ -3149,14 +3646,26 @@ class HabitTracker(hass.Hass):
     def _handle_notification_action(  # noqa: C901, PLR0911, PLR0912
         self,
         event_type: str,
-        data: dict[str, Any],
-        **kwargs: Any,
+        data: dict[str, object],
+        **kwargs: object,
     ) -> None:
+        """Route Companion button events to the corresponding habit or mood.
+
+        Args:
+            event_type: Home Assistant event type.
+            data: Action identifier and optional text reply.
+            **kwargs: Event listener metadata.
+        """
         del event_type, kwargs
         action = data.get("action")
         if not isinstance(action, str):
             return
         parts = action.split("__")
+        match parts:
+            case ["HABIT", owner, number, token, choice] if number.isdecimal():
+                self._handle_habit_choice(owner.lower(), int(number), token, choice)
+                return
+
         if (
             action.startswith("MOOD_CHECKIN__")
             and len(parts) == MOOD_CHECKIN_ACTION_PARTS
@@ -3213,27 +3722,34 @@ class HabitTracker(hass.Hass):
             if user in self.store.data.users:
                 self._clear_notification(user, f"{user}_mood_note_{checkin_id}")
             return
-        if len(parts) != ACTION_PARTS:
-            return
-        verb, user_upper, slot_raw = parts
-        user = user_upper.lower()
+
+        if len(parts) == ACTION_PARTS:
+            verb, user_upper, slot_raw = parts
+            self._handle_completion_action(user_upper.lower(), slot_raw, verb)
+
+    def _handle_completion_action(self, user: str, slot_raw: str, verb: str) -> None:
+        """Apply completion-only buttons for users without interactive controls.
+
+        Args:
+            user: Habit owner.
+            slot_raw: Slot number from the notification.
+            verb: Binary completion or count increment action.
+        """
         try:
             slot = int(slot_raw)
             config = self.store.data.users[user].habits[slot]
         except (KeyError, ValueError):
             return
-        current = (
-            self.store.data.users[user]
-            .completions.get(slot, {})
-            .get(
-                self.datetime().date().isoformat(),
-                0,
-            )
-        )
+
+        if self._user_config(user).get("smart_habit_actions") is True:
+            return
+
         if verb == "MARK_HABIT_AS_COMPLETE" and config.habit_type is HabitType.BINARY:
             self._set_completion(user, slot, 1)
         elif verb == "INCREMENT_HABIT" and config.habit_type is HabitType.COUNTABLE:
-            self._set_completion(user, slot, current + 1)
+            counts = self.store.data.users[user].completions.get(slot, {})
+            today = self.datetime().date().isoformat()
+            self._set_completion(user, slot, counts.get(today, 0) + 1)
 
     def _handle_notification_cleared(
         self,
@@ -3264,10 +3780,16 @@ class HabitTracker(hass.Hass):
                 },
             )
 
-    def _midnight_rollover(self, kwargs: dict[str, Any]) -> None:
+    def _midnight_rollover(self, kwargs: dict[str, object]) -> None:
+        """Expire today's phone choices and start a new local reminder day.
+
+        Args:
+            kwargs: Timer data containing the owner.
+        """
         user = str(kwargs["user"])
         data = self.store.data.users[user]
         for slot in list(data.habits):
+            self._discard_notice(user, slot)
             self._clear_pending(user, slot)
             self.reminders.cancel_end_of_day(user, slot)
         data.end_of_day_reminder_sent_days.clear()
@@ -3327,6 +3849,11 @@ class HabitTracker(hass.Hass):
         return added_spare, retired
 
     def _validate_config(self) -> bool:  # noqa: C901, PLR0912, PLR0915
+        """Validate tracker connection, user and entity settings before startup.
+
+        Returns:
+            Whether all required settings and configured options are valid.
+        """
         errors: list[str] = []
         if len(set(self.users)) != len(self.users):
             errors.append("users (duplicates)")
@@ -3372,6 +3899,15 @@ class HabitTracker(hass.Hass):
                     for key in REQUIRED_USER_KEYS
                     if not isinstance(config.get(key), str) or not config[key]
                 )
+                if not isinstance(config.get("smart_habit_actions", False), bool):
+                    errors.append(f"user_config.{user}.smart_habit_actions")
+
+                player = config.get("habit_episode_entity")
+                if player is not None and (
+                    not isinstance(player, str) or not player.startswith("media_player.")
+                ):
+                    errors.append(f"user_config.{user}.habit_episode_entity")
+
                 receptive_entity = config.get("mood_receptive_entity")
                 if receptive_entity is not None and (
                     not isinstance(receptive_entity, str) or not receptive_entity

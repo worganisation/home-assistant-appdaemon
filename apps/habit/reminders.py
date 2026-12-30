@@ -40,7 +40,16 @@ class ReminderManager:
         final_index: int,
         now: datetime,
     ) -> None:
-        """Replace the pending timer for a habit with an absolute fire time."""
+        """Replace the pending timer for a habit with an absolute fire time.
+
+        Args:
+            user: Habit owner.
+            slot: Habit number.
+            fire_at: Absolute local time identifying this scheduled reminder.
+            reminder_index: One-based attempt to deliver.
+            final_index: Last attempt in the current chain.
+            now: Local scheduling time.
+        """
         self._schedule(
             user,
             self._habit_key(slot),
@@ -50,6 +59,7 @@ class ReminderManager:
             now=now,
             kind="habit",
             slot=slot,
+            scheduled_for=fire_at.isoformat(),
         )
 
     def schedule_mood(
