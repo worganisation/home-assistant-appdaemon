@@ -15,6 +15,7 @@ CHEEKY_INSTRUCTIONS: Final = """For the given task, write three original jokes t
 Make them sound like my brutally honest mate texting me. Keep it simple.
 Tell me to do the task and why, in one funny sentence. Stick to real consequences.
 12 words or less. No stats, streaks, health advice, threats or emojis.
+Use only the facts given. Don't invent activities, time spent, or progress.
 Put each on a line by itself, best first."""
 
 MAX_NUDGE_LENGTH: Final = 110
@@ -26,17 +27,19 @@ STREAK_CLAIM: Final = re.compile(
 )
 UNSUITABLE_COPY: Final = re.compile(
     r"\b(?:it['\u2019]s time|time for your|don['\u2019]t forget|habit|friendly reminder|I can see you)\b"
+    r"|\b(?:first|second|third|fourth|fifth|last|next|another|one more) (?:scene|episode)\b"
     r"|^skip it\b|\d+%|\b(?:skip today|I saw you|I['\u2019]ve seen you)\b|[\n()#*\U0001f300-\U0001faff]",
     re.IGNORECASE,
 )
 
 
-def cheeky_context(config: HabitConfig, attempt: int | None) -> str:
+def cheeky_context(config: HabitConfig, attempt: int | None, cue: str = "") -> str:
     """Describe the task and exclude recent ideas without supplying a draft.
 
     Args:
         config: Habit and the last few reminders for this slot.
         attempt: One-based reminder index, or None for the final logging check.
+        cue: One verified observation about the current situation.
 
     Returns:
         Task, tone and recent lines to avoid.
@@ -59,10 +62,22 @@ def cheeky_context(config: HabitConfig, attempt: int | None) -> str:
             "and 'before midnight' every time. Be sarcastic about the paperwork.",
         )
     else:
-        if attempt > 1:
-            context.append(f"Reminder {attempt}. Sound a little more exasperated.")
+        if attempt == 1:
+            context.append("First nudge. Keep it playful and lightly cheeky.")
+        elif attempt == 2:  # noqa: PLR2004
+            context.append("Use biting sarcasm about putting this task off.")
+        else:
+            context.append(
+                "Repeated nudge. Sound utterly fed up. Swear at the delay and name the task. "
+                "Roast the procrastination, never the person's worth.",
+            )
 
-        if recent and "?" not in recent[-1]:
+        if cue:
+            context.append(
+                f"Use this fact for the punchline: {cue} "
+                "No invented people, viewing progress, or other details.",
+            )
+        elif recent and "?" not in recent[-1]:
             context.append("Make each reminder a sarcastic question about the task.")
 
         context.append(f"Task: {json.dumps(config.name, ensure_ascii=False)}")

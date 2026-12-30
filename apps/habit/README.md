@@ -17,6 +17,7 @@ change.
 - `mqtt.py` publishes Home Assistant MQTT discovery, state, attributes, and
   availability.
 - `reminders.py` owns absolute next-fire timers per habit slot.
+- `snoozes.py` reads personal playback state, selects a writing cue and builds phone actions.
 - `messages.py` builds writing prompts, selects fresh reminders and formats streak warnings.
 - `store.py` writes the versioned JSON store atomically and keeps a backup plus an
   append-only completion audit log.
@@ -182,8 +183,7 @@ mood clears the pair, creates exactly one check-in through the shared write path
 sends a text-reply notification for a note tied to that check-in. Cleared companion
 events remove the sibling notification where the mobile app exposes them.
 
-Notifications are sent through the user's configured `script.notify_*` script. Their
-action button either marks a binary habit complete or increments a countable habit.
+Notifications go through the user's configured `script.notify_*` script. The completion button marks a binary habit complete or increments a countable habit.
 
 Habit notifications mention a streak only when missing today breaks it. The title starts with **🚨 STREAK AT RISK** and the body spells out the loss. The app adds this warning to scheduled, repeat and end-of-day reminders independently of AI generation. For daily habits, yesterday must count. For weekly habits, an existing run is at risk when every remaining day through Sunday is essential to reach the minimum. A completed or exempt date counts once. A weekly run can still be saved after a gap, in which case the notification omits the length if the sensor reads zero.
 
@@ -194,11 +194,24 @@ for streak calculations. Pending habit reminder chains are cleared and incomplet
 habits are re-seeded for the new day. Mood draft state and mood reminder scheduling
 roll at the 04:00 logical-day boundary instead.
 
+### Phone snoozes
+
+Set `smart_habit_actions: true` in the owner's `user_config` for interactive reminders. The main notification offers **Done** or **+1**, **15 min** and **Quiet today**. When an event is available, **More** opens the event choice, **Quiet today** and **Back** on the same notification. Opening a menu leaves the schedule running.
+
+| Action | Behaviour |
+| --- | --- |
+| 15 min | Replace the next timer with a fresh nudge in 15 minutes. The button disappears when that would reach the final check or midnight. |
+| When home | Available when the configured person is away. Wait for their state to return to `home`. |
+| After episode | Available at home during an identified episode on the owner's `habit_episode_entity`. Resume when playback stops or another item starts, including autoplay. Pauses and unavailable states keep the wait active. |
+| Quiet today | Silence this habit through midnight, including the final check. If skipping would cost a streak, require **Quiet anyway**. The habit stays due and can still be logged. |
+
+A snooze replays the same attempt with fresh text. Later repeats follow the usual interval from that delivery. While waiting for an event, the next reminder datetime is empty. The tracker saves the condition in `habit_notices` and rechecks it on selection and startup. Only the current phone view can act on the habit. Completion cancels the wait, and the optional 23:55 check takes precedence over an outstanding snooze. Midnight resets the phone choices. Swiping a notification away leaves the schedule alone.
+
 ## AI reminders
 
-Set `cheeky_habit_reminders: true` in a user's `user_config` and enable AI on the habit for playful reminders. Each scheduled reminder, repeat and 23:55 check requests three original lines in one call to the configured AI task. Repeats ask for a more exasperated tone and include the attempt number. The final check asks only about logging completed tasks before midnight.
+Set `cheeky_habit_reminders: true` in a user's `user_config` and enable AI on the habit for playful reminders. Each scheduled reminder, repeat and 23:55 check requests three original lines in one call to the configured AI task. The first nudge is playful, the second is sarcastic and subsequent nudges get blunt. At home, the model can use one current detail, in priority order of arrival within the last 15 minutes, watching an episode on the personal player, or local heat of at least 25°C. The final check asks only about logging completed tasks before midnight.
 
-Each habit keeps up to eight recent lines in the local store. The model sees those lines so it can avoid repeating itself. Renaming the habit or changing its type clears the history. Playful prompts exclude mood notes, location, calendar and streak data. The tracker selects the first suitable line, skipping near-duplicates and streak claims. It sends a plain reminder if AI is off, unavailable or returns no usable text. The tracker adds a warning only when missing today would cost an existing streak.
+Each habit keeps up to eight recent lines in the local store. The model sees those lines so it can avoid repeating itself. Renaming the habit or changing its type clears the history. Playful prompts exclude mood notes, precise locations, calendar details, streak data, media titles and episode identifiers. The tracker selects the first suitable line, skipping near-duplicates and streak claims. It sends a plain reminder if AI is off, unavailable or returns no usable text. The tracker adds a warning only when missing today would cost an existing streak.
 
 The default habit voice is neutral. Neutral AI reminders and scheduled mood reminders use the configured `ai_task` entity. Their context can include:
 
