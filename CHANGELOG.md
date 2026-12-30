@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.45.0 (2026-12-30)
+
+### Features
+
+- Add contextual habit reminders and smart snoozes
+  ([#388](https://github.com/worganisation/home-assistant-appdaemon/pull/388),
+  [`832c830`](https://github.com/worganisation/home-assistant-appdaemon/commit/832c830c33aa488b47137368666524d0243a2c2d))
+
+
 ## v0.44.1 (2026-12-30)
 
 ### Bug Fixes
