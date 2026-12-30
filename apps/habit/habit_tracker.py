@@ -3660,11 +3660,14 @@ class HabitTracker(hass.Hass):
         action = data.get("action")
         if not isinstance(action, str):
             return
+
         parts = action.split("__")
         match parts:
             case ["HABIT", owner, number, token, choice] if number.isdecimal():
                 self._handle_habit_choice(owner.lower(), int(number), token, choice)
                 return
+            case _:
+                pass
 
         if (
             action.startswith("MOOD_CHECKIN__")
