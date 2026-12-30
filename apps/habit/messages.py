@@ -25,11 +25,22 @@ STREAK_CLAIM: Final = re.compile(
     r"streak|days? in a row|\d+[- ]day run|break the chain",
     re.IGNORECASE,
 )
-UNSUITABLE_COPY: Final = re.compile(
-    r"\b(?:it['\u2019]s time|time for your|don['\u2019]t forget|habit|friendly reminder|I can see you)\b"
-    r"|\b(?:first|second|third|fourth|fifth|last|next|another|one more) (?:scene|episode)\b"
-    r"|^skip it\b|\d+%|\b(?:skip today|I saw you|I['\u2019]ve seen you)\b|[\n()#*\U0001f300-\U0001faff]",
+STOCK_WORDING: Final = re.compile(
+    r"\b(?:it['\u2019]s time|time for your|don['\u2019]t forget|habit|friendly reminder)\b",
     re.IGNORECASE,
+)
+UNSUPPORTED_CONTEXT: Final = re.compile(
+    r"\b(?:I can see you|I saw you|I['\u2019]ve seen you)\b"
+    r"|\b(?:first|second|third|fourth|fifth|last|next|another|one more) (?:scene|episode)\b"
+    r"|^skip it\b|\bskip today\b",
+    re.IGNORECASE,
+)
+COPY_CHECKS: Final = (
+    (STREAK_CLAIM, "streak claim"),
+    (STOCK_WORDING, "generic reminder wording"),
+    (UNSUPPORTED_CONTEXT, "invented context or advice to skip"),
+    (re.compile(r"[()#*\U0001f300-\U0001faff]"), "formatting or emoji"),
+    (re.compile(r"\d+%"), "invented percentage"),
 )
 
 
@@ -97,13 +108,62 @@ def _normalise(text: str) -> str:
     return "".join(char for char in text.casefold() if char.isalnum())
 
 
+def _rejection_reason(  # noqa: PLR0911
+    candidate: str,
+    quantities: set[str],
+    previous: list[str],
+    *,
+    final: bool,
+) -> str | None:
+    """Explain the first failed check without exposing the model's text.
+
+    Args:
+        candidate: One suggestion without list markers.
+        quantities: Numeric tokens allowed by the habit name.
+        previous: Normalised reminders already sent for this habit.
+        final: Whether the reminder is only for logging before midnight.
+
+    Returns:
+        A reason suitable for logs and retry feedback, or None for usable copy.
+    """
+    if len(candidate) > MAX_NUDGE_LENGTH:
+        return "too long"
+    if len(re.findall(r"[.!?]+(?:\s|$)", candidate)) > MAX_NUDGE_SENTENCES:
+        return "too many sentences"
+
+    for pattern, reason in COPY_CHECKS:
+        if pattern.search(candidate):
+            return reason
+
+    if not quantities.issuperset(re.findall(r"\b\d+\w*", candidate.casefold())):
+        return "number outside the task"
+    if not final and "midnight" in candidate.casefold():
+        return "unrequested midnight deadline"
+    if final and not (
+        re.search(r"\blog\b", candidate, re.IGNORECASE)
+        and "before midnight" in candidate.casefold()
+    ):
+        return "missing 'log' or 'before midnight'"
+
+    if not (normalised := _normalise(candidate)):
+        return "empty suggestion"
+
+    if any(
+        SequenceMatcher(None, normalised, old).ratio() >= REPEAT_SIMILARITY
+        for old in previous
+    ):
+        return "too similar to a recent reminder"
+
+    return None
+
+
 def select_nudge(
     message: str,
     config: HabitConfig,
     *,
     cheeky: bool,
     final: bool,
-) -> str | None:
+) -> tuple[str | None, list[str]]:
     """Select the first fresh, usable suggestion in the model's preferred order.
 
     Args:
@@ -113,42 +173,31 @@ def select_nudge(
         final: Whether the reminder is only for logging before midnight.
 
     Returns:
-        A single nudge or None to use the plain reminder.
+        The selected line, if any, and one reason per rejected suggestion in order.
     """
     if not cheeky:
-        return None if STREAK_CLAIM.search(message) else message
+        return (None, ["streak claim"]) if STREAK_CLAIM.search(message) else (message, [])
 
     quantities = set(re.findall(r"\b\d+\w*", config.name.casefold()))
     previous = [_normalise(line) for line in config.recent_nudges]
+    rejected: list[str] = []
     for line in message.splitlines():
+        if not line.strip():
+            continue
+
         candidate = re.sub(r"^\s*(?:[1-3][.)]|[-•])\s+", "", line).strip(' "“”')
-        if (
-            not candidate
-            or len(candidate) > MAX_NUDGE_LENGTH
-            or len(re.findall(r"[.!?]+(?:\s|$)", candidate)) > MAX_NUDGE_SENTENCES
-            or STREAK_CLAIM.search(candidate)
-            or UNSUITABLE_COPY.search(candidate)
-            or not quantities.issuperset(re.findall(r"\b\d+\w*", candidate.casefold()))
+        if reason := _rejection_reason(
+            candidate,
+            quantities,
+            previous,
+            final=final,
         ):
+            rejected.append(reason)
             continue
 
-        if not final and "midnight" in candidate.casefold():
-            continue
+        return candidate, rejected
 
-        if final and not (
-            re.search(r"\blog\b", candidate, re.IGNORECASE)
-            and "before midnight" in candidate.casefold()
-        ):
-            continue
-
-        normalised = _normalise(candidate)
-        if normalised and all(
-            SequenceMatcher(None, normalised, old).ratio() < REPEAT_SIMILARITY
-            for old in previous
-        ):
-            return candidate
-
-    return None
+    return None, rejected
 
 
 def habit_notification(
