@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.44.1 (2026-12-30)
+
+### Bug Fixes
+
+- Restore Home Assistant version and Lovelace pull requests
+  ([#387](https://github.com/worganisation/home-assistant-appdaemon/pull/387),
+  [`73ce9b1`](https://github.com/worganisation/home-assistant-appdaemon/commit/73ce9b1338ee06002d577cbf6665048d6ef5dd6c))
+
+
 ## v0.44.0 (2026-12-29)
 
 ### Features
