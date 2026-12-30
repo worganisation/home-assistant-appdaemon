@@ -7,14 +7,23 @@ import os
 import shutil
 import threading
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from .models import SCHEMA_VERSION, MoodCheckIn, StoreData, UnsupportedSchemaVersionError
+from .models import (
+    SCHEMA_VERSION,
+    StoreData,
+    UnsupportedSchemaVersionError,
+    logical_date_for,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from .models import MoodCheckIn
+    from .widget import WidgetSubmission
 
 
 class HabitStore:
@@ -104,29 +113,95 @@ class HabitStore:
         )
 
     def save(self) -> None:
-        """Atomically persist current data and retain the previous valid version."""
+        """Atomically persist current data and retain the previous valid version.
+
+        Raises:
+            OSError: The data could not be persisted.
+        """
         with self._lock:
-            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            payload = json.dumps(
-                self.data.to_dict(),
-                indent=2,
-                sort_keys=True,
+            self._write(self.data)
+
+    def record_widget(
+        self,
+        user: str,
+        submission: WidgetSubmission,
+        now: datetime,
+    ) -> MoodCheckIn | None:
+        """Commit a widget operation and its receipt under one lock.
+
+        Args:
+            user: Owner of the widget.
+            submission: Validated request from the phone.
+            now: Current time in the tracker's time zone.
+
+        Returns:
+            The changed record, or None for a replay or superseded operation.
+
+        Raises:
+            ValueError: The submission conflicts with the stored check-in.
+            OSError: The store or audit log could not be written.
+        """
+        with self._lock:
+            current = self.data.users[user]
+            if (entry := submission.resolve(current, now)) is None:
+                return None
+
+            creating = entry.id not in current.mood_widget_receipts
+            if creating:
+                entries = [*current.mood_checkins, entry]
+            else:
+                entries = [
+                    entry if item.id == entry.id else item
+                    for item in current.mood_checkins
+                ]
+
+            updated = replace(
+                current,
+                mood_checkins=entries,
+                mood_widget_receipts=current.mood_widget_receipts
+                | {entry.id: bool(entry.note)},
+                mood_narratives=current.mood_narratives.copy(),
             )
-            temporary = self.directory / f".store-{os.getpid()}-{uuid.uuid4().hex}.tmp"
-            temporary.write_text(f"{payload}\n", encoding="utf-8")
-            temporary.chmod(0o600)
-            with temporary.open("r+", encoding="utf-8") as file:
-                file.flush()
-                os.fsync(file.fileno())
-            if self.path.exists():
-                shutil.copy2(self.path, self.backup_path)
-            temporary.replace(self.path)
-            self.path.chmod(0o600)
-            directory_fd = os.open(self.directory, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            updated.mood_narratives.pop(entry.logical_date, None)
+            if creating and entry.logical_date == logical_date_for(now).isoformat():
+                updated.pending_mood_reminder = None
+
+            self._write(replace(self.data, users=self.data.users | {user: updated}))
+            self.data.users[user] = updated
+            self.append_mood_log(user, "create" if creating else "update", entry)
+
+            return entry
+
+    def _write(self, snapshot: StoreData) -> None:
+        """Persist a complete store snapshot while holding the store lock.
+
+        Args:
+            snapshot: State to install atomically on disk.
+
+        Raises:
+            OSError: The snapshot could not be persisted.
+        """
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        payload = json.dumps(
+            snapshot.to_dict(),
+            indent=2,
+            sort_keys=True,
+        )
+        temporary = self.directory / f".store-{os.getpid()}-{uuid.uuid4().hex}.tmp"
+        temporary.write_text(f"{payload}\n", encoding="utf-8")
+        temporary.chmod(0o600)
+        with temporary.open("r+", encoding="utf-8") as file:
+            file.flush()
+            os.fsync(file.fileno())
+        if self.path.exists():
+            shutil.copy2(self.path, self.backup_path)
+        temporary.replace(self.path)
+        self.path.chmod(0o600)
+        directory_fd = os.open(self.directory, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
 
     def _quarantine(self, path: Path) -> None:
         timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
