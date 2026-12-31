@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.46.0 (2026-12-31)
+
+### Features
+
+- Enable automatic habit completion from Home Assistant templates
+  ([#381](https://github.com/worganisation/home-assistant-appdaemon/pull/381),
+  [`62330be`](https://github.com/worganisation/home-assistant-appdaemon/commit/62330be0fa4e095e866301889a44d5df958e7ac9))
+
+
 ## v0.45.1 (2026-12-30)
 
 ### Bug Fixes
