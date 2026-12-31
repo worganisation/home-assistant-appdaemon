@@ -71,7 +71,7 @@ class ActivityHistory:
         size: int,
         now: float,
     ) -> Activity | None:
-        """Record an upload counter and evaluate the seeding grace periods.
+        """Record an upload counter and score sufficiently observed seeders.
 
         Args:
             torrent_hash: Info hash of the torrent.
@@ -81,8 +81,8 @@ class ActivityHistory:
             now: Observation time as a Unix timestamp.
 
         Returns:
-            Activity score and last meaningful upload time when both grace
-            periods have elapsed, or None while the torrent is protected.
+            Activity score and last meaningful upload time, or None until the
+            torrent has valid counters and a full day of completed observations.
         """
         if uploaded < 0 or completion <= 0 or completion > now or size <= 0:
             self.forget(torrent_hash)
@@ -140,7 +140,7 @@ class ActivityHistory:
                 (torrent_hash, now - 8 * DAY),
             )
 
-        if now - max(since, completion) < DAY or now - last_activity < ACTIVITY_GRACE:
+        if now - max(since, completion) < DAY:
             return None
 
         scores = [

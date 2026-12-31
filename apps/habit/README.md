@@ -17,6 +17,8 @@ change.
 - `mqtt.py` publishes Home Assistant MQTT discovery, state, attributes, and
   availability.
 - `reminders.py` owns absolute next-fire timers per habit slot.
+- `snoozes.py` reads personal playback state, selects a writing cue and builds phone actions.
+- `messages.py` builds writing prompts, selects fresh reminders and formats streak warnings.
 - `store.py` writes the versioned JSON store atomically and keeps a backup plus an
   append-only completion audit log.
 
@@ -97,9 +99,11 @@ replace or block deterministic statistics.
 
 ### Automatic completion
 
-`template_evaluation_enabled` gates completion across all users. Requirement checks and dependency subscriptions operate independently. Review every slot's mode before enabling the gate. Save the expression in `text.<user>_habit_<slot>_completion_template` first (255 characters maximum), then select the mode in `select.<user>_habit_<slot>_completion_mode`. To stop, select `manual` before clearing the expression. Check `watched_entities` and `template_error` on the slot's name text entity.
+AppDaemon enables completion templates for all users with `template_evaluation_enabled: true`. Each habit defaults to `manual` until its owner selects an automatic mode. Requirement checks and dependency subscriptions work independently of this setting.
 
-`instant` evaluates the current value after a trailing debounce. A true first sample at startup, after configuration or on a fresh local day can complete the habit. Use a retained timestamp bounded to today for short signals. For a sensor that stores a Unix timestamp in its session attribute, use a single line such as
+Save the expression in `text.<user>_habit_<slot>_completion_template` first (255 characters maximum), then select the mode in `select.<user>_habit_<slot>_completion_mode`. To stop, select `manual` before clearing the expression. Check `watched_entities` and `template_error` on the slot's name text entity.
+
+`instant` checks the current value two seconds after the last state change and completes the habit when the result becomes true. A true first sample at startup, after configuration or on a fresh local day can complete the habit. Use a retained timestamp bounded to today for short signals. For a sensor that stores a Unix timestamp in its session attribute, use a single line such as
 
 ```jinja
 {% set s = state_attr('sensor.session', 'session') %}{% set t = s.get('completed_at', 0) | float(0) if s is mapping else 0 %}{{ as_timestamp(today_at('00:00')) <= t <= as_timestamp(now()) }}
@@ -197,8 +201,9 @@ mood clears the pair, creates exactly one check-in through the shared write path
 sends a text-reply notification for a note tied to that check-in. Cleared companion
 events remove the sibling notification where the mobile app exposes them.
 
-Notifications are sent through the user's configured `script.notify_*` script. Their
-action button either marks a binary habit complete or increments a countable habit.
+Notifications go through the user's configured `script.notify_*` script. The completion button marks a binary habit complete or increments a countable habit.
+
+Habit notifications mention a streak only when missing today breaks it. The title starts with **🚨 STREAK AT RISK** and the body spells out the loss. The app adds this warning to scheduled, repeat and end-of-day reminders independently of AI generation. For daily habits, yesterday must count. For weekly habits, an existing run is at risk when every remaining day through Sunday is essential to reach the minimum. A completed or exempt date counts once. A weekly run can still be saved after a gap, in which case the notification omits the length if the sensor reads zero.
 
 Each habit can also opt in to an independent end-of-day reminder with `switch.<user>_habit_<slot>_end_of_day_reminder`. At 23:55 local time, the app sends one final notification when that habit is still incomplete. The notification shows an Android countdown to local midnight and automatically dismisses at midnight. Late reminders use only the remaining seconds until midnight. This timer is derived from the fixed daily time rather than stored in `pending_reminders`, and it neither consumes nor changes the scheduled/repeating reminder chain. Enabling it after 23:55 sends the check immediately if the habit is still incomplete.
 
@@ -207,13 +212,30 @@ for streak calculations. Pending habit reminder chains are cleared and incomplet
 habits are re-seeded for the new day. Mood draft state and mood reminder scheduling
 roll at the 04:00 logical-day boundary instead.
 
+### Phone snoozes
+
+Set `smart_habit_actions: true` in the owner's `user_config` for interactive reminders. The main notification offers **Done** or **+1**, **15 min** and **Quiet today**. When an event is available, **More** opens the event choice, **Quiet today** and **Back** on the same notification. Opening a menu leaves the schedule running.
+
+| Action | Behaviour |
+| --- | --- |
+| 15 min | Replace the next timer with a fresh nudge in 15 minutes. The button disappears when that would reach the final check or midnight. |
+| When home | Available when the configured person is away. Wait for their state to return to `home`. |
+| After episode | Available at home during an identified episode on the owner's `habit_episode_entity`. Resume when playback stops or another item starts, including autoplay. Pauses and unavailable states keep the wait active. |
+| Quiet today | Silence this habit through midnight, including the final check. If skipping would cost a streak, require **Quiet anyway**. The habit stays due and can still be logged. |
+
+A snooze replays the same attempt with fresh text. Later repeats follow the usual interval from that delivery. While waiting for an event, the next reminder datetime is empty. The tracker saves the condition in `habit_notices` and rechecks it on selection and startup. Only the current phone view can act on the habit. Completion cancels the wait, and the optional 23:55 check takes precedence over an outstanding snooze. Midnight resets the phone choices. Swiping a notification away leaves the schedule alone.
+
 ## AI reminders
 
-When a habit's AI-reminder switch is enabled, or when a mood reminder fires, the
-app calls the configured `ai_task` entity and asks it for a short reminder.
-Context can include:
+Set `cheeky_habit_reminders: true` in a user's `user_config` for playful reminders. Enable AI on the habit to request three original lines for each scheduled reminder, repeat and 23:55 check. The first nudge is playful, the second is sarcastic and subsequent nudges get blunt. At home, the model can use one current detail, in priority order of arrival within the last 15 minutes, watching an episode on the personal player, or local heat of at least 25°C. The final check asks only about logging completed tasks before midnight.
 
-- Current streak, completion age, and recent completion rate (habits).
+Each habit keeps up to eight recent lines in the local store. The model sees those lines so it can avoid repeating itself. Renaming the habit or changing its type clears the history. Playful prompts exclude mood notes, precise locations, calendar details, streak data, media titles and episode identifiers. The tracker selects the first suitable line, skipping near-duplicates and streak claims. The tracker adds a warning only when missing today would cost an existing streak.
+
+If every playful suggestion fails a check, the tracker gives the AI task the reasons and asks once for three fresh ideas. Both calls share 45 seconds and reserve three seconds for delivery before midnight. If AI is off, fails, returns no text or runs out of suitable suggestions, the tracker sends a local fallback in the user's chosen tone. AppDaemon logs the user, slot, generation and rejection reasons in order, without the rejected text. The send log identifies AI or fallback copy.
+
+The default habit voice is neutral. Neutral AI reminders and scheduled mood reminders use the configured `ai_task` entity. Their context can include:
+
+- Completion age and recent completion rate (habits).
 - Current habit status, requirement state, compliance rate, and not-required count.
 - Mood streak and that today's mood is still unset (mood reminders).
 - Mood and mood note (habit reminders).

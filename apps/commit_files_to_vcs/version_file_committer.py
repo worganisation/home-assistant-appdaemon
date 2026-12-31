@@ -1,9 +1,10 @@
-"""Commit the version file to GitHub."""
+"""Keep the Home Assistant configuration checks aligned with running Core."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
 
 from appdaemon.plugins.hass.hassapi import Hass
 from github import Github, InputGitAuthor
@@ -16,39 +17,58 @@ REPO_NAME: Final[str] = "worganisation/home-assistant"
 
 
 class VersionFileCommitter(Hass):
-    """AppDaemon app to commit the version file to GitHub."""
-
-    VERSION_FILE_PATH: Final[Path] = Path("/homeassistant/.HA_VERSION")
+    """Propose the running Core version for Home Assistant's CI matrix."""
 
     github_author: InputGitAuthor
     repo: Repository
 
     def initialize(self) -> None:
-        """Initialize the app."""
-        self.repo = Github(auth=Token(self.args["github_token"])).get_repo(REPO_NAME)
+        """Check the Core version on app startup and Home Assistant reconnects.
+
+        Raises:
+            OSError: The Home Assistant bot token file cannot be read.
+            GithubException: The bot cannot access the configuration repository.
+        """
+        token_file = Path(self.args["github_token_file"])
+        auth = Token(token_file.read_text(encoding="utf-8").strip())
+        self.repo = Github(auth=auth).get_repo(REPO_NAME)
 
         self.github_author = InputGitAuthor(
             name="Home Assistant",
             email=self.args.get("github_email", ""),
         )
 
-        self.listen_event(self.commit_version_file, "homeassistant_start")
-
-        # Run on app init to cover system reboot
-        self.commit_version_file("homeassistant_start", {})
+        self.listen_event(self.commit_version_file, "plugin_started")
+        self.commit_version_file("plugin_started", {})
 
     def commit_version_file(
         self,
         event_type: str,
-        data: dict[str, Any],
-        **kwargs: Any,
+        data: dict[str, object],
+        **kwargs: object,
     ) -> None:
-        """Commit the version file to GitHub on startup."""
+        """Open a version PR when the running stable Core differs from main.
+
+        Args:
+            event_type: AppDaemon event name.
+            data: Plugin connection details.
+            **kwargs: AppDaemon callback metadata.
+
+        Raises:
+            TypeError: The repository version path is a directory.
+            GithubException: GitHub rejects a repository or pull request operation.
+        """
         del event_type, data, kwargs
 
-        local_version = self.VERSION_FILE_PATH.read_text(encoding="utf-8").strip()
+        local_version = (self.get_plugin_config() or {}).get("version")
+        if not isinstance(local_version, str) or not re.fullmatch(
+            r"[0-9]{4}\.[0-9]+\.[0-9]+",
+            local_version,
+        ):
+            self.log("Skipping version PR for Core version %s", local_version)
+            return
 
-        self.log("Local version: %s", local_version)
+        self.log("Running Core version: %s", local_version)
 
         remote_file = self.repo.get_contents(".HA_VERSION")
 
@@ -72,7 +92,7 @@ class VersionFileCommitter(Hass):
                 sha=ref.object.sha,
             )
 
-            commit_message = f"Bump Home Assistant version to `{local_version}`"
+            commit_message = f"chore(ha): check config against Core {local_version}"
 
             self.log("Creating commit with message: %s", commit_message)
 
@@ -90,6 +110,12 @@ class VersionFileCommitter(Hass):
 
             pr = self.repo.create_pull(
                 title=commit_message,
+                body=(
+                    "<details>\n<summary>Summary</summary>\n\n"
+                    f"Test the configuration against Home Assistant Core {local_version}, "
+                    "the installed version, alongside the latest stable release. "
+                    f"The current checks target {remote_version}.\n\n</details>"
+                ),
                 head=branch_name,
                 base="main",
                 draft=False,
@@ -101,6 +127,6 @@ class VersionFileCommitter(Hass):
 
             self.persistent_notification(
                 title="Home Assistant Version Bump",
-                message=f"A [pull request]({pr.html_url}) has been created to bump the current"
-                f" Home Assistant version from {remote_version} to {local_version}.",
+                message=f"[Update the configuration checks]({pr.html_url}) from "
+                f"Core {remote_version} to the installed version, {local_version}.",
             )

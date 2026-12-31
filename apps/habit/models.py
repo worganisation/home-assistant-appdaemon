@@ -15,6 +15,7 @@ MIN_SCHEMA_VERSION: Final[int] = 1
 MAX_NAME_LENGTH: Final[int] = 255
 MAX_TEMPLATE_LENGTH: Final[int] = 255
 MAX_REPEAT_COUNT: Final[int] = 100
+MAX_RECENT_NUDGES: Final[int] = 8
 MAX_REPEAT_INTERVAL: Final[int] = 1440
 MAX_DURATION_MINUTES: Final[int] = 1440
 MAX_DAYS_PER_WEEK: Final[int] = 7
@@ -110,6 +111,7 @@ class HabitConfig:
     completion_template: str = ""
     completion_duration_minutes: int = 30
     requirement_template: str = ""
+    recent_nudges: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Reject malformed persisted or MQTT-provided configuration."""
@@ -159,8 +161,19 @@ class HabitConfig:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> Self:
-        """Parse and validate a configuration mapping."""
+    def from_dict(cls, value: dict[str, object]) -> Self:
+        """Load a habit and its bounded reminder history.
+
+        Args:
+            value: Stored configuration for one slot.
+
+        Returns:
+            Validated habit settings with the most recent nudges in send order.
+
+        Raises:
+            TypeError: A field has the wrong type.
+            ValueError: A setting is outside its supported range.
+        """
         return cls(
             slot=_integer(value, "slot"),
             name=_string(value, "name", ""),
@@ -197,6 +210,55 @@ class HabitConfig:
                 30,
             ),
             requirement_template=_string(value, "requirement_template", ""),
+            recent_nudges=_string_list(value.get("recent_nudges", []))[
+                -MAX_RECENT_NUDGES:
+            ],
+        )
+
+
+class NoticeMode(StrEnum):
+    """Current phone view or the user's chosen deferral for one habit."""
+
+    MAIN = "main"
+    MORE = "more"
+    CONFIRM = "confirm"
+    WAITING = "waiting"
+    DELAYED = "delayed"
+    QUIET = "quiet"
+
+
+@dataclass(slots=True)
+class HabitNotice:
+    """Today's interactive reminder. A zero attempt denotes the final check."""
+
+    day: str
+    attempt: int
+    message: str
+    token: str
+    mode: NoticeMode = NoticeMode.MAIN
+    event: str | None = None
+
+    @classmethod
+    def from_dict(cls, value: dict[str, object]) -> Self:
+        """Read one saved notification or snooze.
+
+        Args:
+            value: Persisted state for one slot.
+
+        Returns:
+            The active notification, including its original event target.
+
+        Raises:
+            TypeError: A required field has the wrong type.
+            ValueError: The mode, date or attempt is invalid.
+        """
+        return cls(
+            day=_date_string(_string(value, "day")),
+            attempt=_nonnegative_integer(value.get("attempt")),
+            message=_string(value, "message"),
+            token=_string(value, "token"),
+            mode=NoticeMode(_string(value, "mode")),
+            event=_optional_string(value, "event"),
         )
 
 
@@ -366,6 +428,7 @@ class UserData:
     completions: dict[int, dict[str, int]] = field(default_factory=dict)
     not_required_days: dict[int, set[str]] = field(default_factory=dict)
     pending_reminders: dict[int, PendingReminder] = field(default_factory=dict)
+    habit_notices: dict[int, HabitNotice] = field(default_factory=dict)
     end_of_day_reminder_sent_days: dict[int, str] = field(default_factory=dict)
     template_progress: dict[int, TemplateProgress] = field(default_factory=dict)
     mood_checkins: list[MoodCheckIn] = field(default_factory=list)
@@ -428,7 +491,11 @@ class UserData:
             raise ValueError("too many retained mood calendar prompt ids")
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize user data."""
+        """Serialize user data.
+
+        Returns:
+            Habit, notification and mood state for the local JSON store.
+        """
         return {
             "habits": {
                 str(slot): config.to_dict() for slot, config in self.habits.items()
@@ -444,6 +511,9 @@ class UserData:
             "pending_reminders": {
                 str(slot): pending.to_dict()
                 for slot, pending in self.pending_reminders.items()
+            },
+            "habit_notices": {
+                str(slot): asdict(notice) for slot, notice in self.habit_notices.items()
             },
             "end_of_day_reminder_sent_days": {
                 str(slot): day for slot, day in self.end_of_day_reminder_sent_days.items()
@@ -478,8 +548,19 @@ class UserData:
         }
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> Self:
-        """Parse and validate persisted user data."""
+    def from_dict(cls, value: dict[str, object]) -> Self:
+        """Parse and validate persisted user data.
+
+        Args:
+            value: Stored data for a single owner.
+
+        Returns:
+            Validated habits, reminders and mood records.
+
+        Raises:
+            TypeError: A stored field has an invalid type.
+            ValueError: A stored setting or record is invalid.
+        """
         raw_habits = _mapping(value, "habits")
         raw_completions = _mapping(value, "completions")
         habits = {
@@ -545,6 +626,10 @@ class UserData:
             completions=completions,
             not_required_days=not_required_days,
             pending_reminders=pending_reminders,
+            habit_notices={
+                int(slot): HabitNotice.from_dict(_dict(item))
+                for slot, item in _mapping(value, "habit_notices").items()
+            },
             end_of_day_reminder_sent_days=end_of_day_reminder_sent_days,
             template_progress=template_progress,
             mood_checkins=mood_checkins,
@@ -769,6 +854,7 @@ class StreakStats:
     completion_rate_28_days: float
     compliance_rate_28_days: float
     not_required_days_28: int
+    streak_at_risk: bool
 
 
 def calculate_streak(
@@ -778,13 +864,27 @@ def calculate_streak(
     min_days_per_week: int,
     not_required_days: set[str] | None = None,
 ) -> StreakStats:
-    """Calculate streak and completion metrics for required and skipped days."""
+    """Calculate habit history metrics and whether missing today breaks a run.
+
+    Args:
+        completions: Counts by local ISO date.
+        today: Local calendar day of the calculation.
+        min_days_per_week: Required days per Monday to Sunday week.
+        not_required_days: Local ISO dates that preserve continuity without a count.
+
+    Returns:
+        The displayed streak, recent activity and risk for today.
+
+    Raises:
+        ValueError: A stored date is invalid.
+    """
     completed = {
         date.fromisoformat(day) for day, count in completions.items() if count > 0
     }
     skipped = {date.fromisoformat(day) for day in (not_required_days or set())}
     satisfied = completed | skipped
     anchor = today if today in satisfied else today - timedelta(days=1)
+
     streak = (
         _strict_daily_streak(satisfied, anchor)
         if min_days_per_week == MAX_DAYS_PER_WEEK
@@ -795,6 +895,7 @@ def calculate_streak(
             min_days_per_week=min_days_per_week,
         )
     )
+
     latest = max(completed, default=None)
     days_since = -1 if latest is None else (today - latest).days
     completed_28 = sum(
@@ -813,12 +914,46 @@ def calculate_streak(
     compliance_rate = (
         100.0 if required_28 == 0 else round(completed_required_28 / required_28 * 100, 1)
     )
+
     return StreakStats(
         streak,
         days_since,
         round(completed_28 / 28 * 100, 1),
         compliance_rate,
         skipped_28,
+        _streak_at_risk(satisfied, today, min_days_per_week),
+    )
+
+
+def _streak_at_risk(satisfied: set[date], today: date, minimum: int) -> bool:
+    """Check whether a miss makes an existing streak impossible to keep.
+
+    Args:
+        satisfied: Distinct completed or exempt days.
+        today: Local calendar day being considered.
+        minimum: Required days per week.
+
+    Returns:
+        Whether the run can continue only if today counts.
+    """
+    if today in satisfied:
+        return False
+
+    if minimum == MAX_DAYS_PER_WEEK:
+        return today - timedelta(days=1) in satisfied
+
+    monday = _week_start(today)
+    days_so_far = sum(monday <= day < today for day in satisfied)
+    days_left = MAX_DAYS_PER_WEEK - today.weekday()
+    if days_so_far + days_left != minimum:
+        return False
+
+    # A weekly run can bridge a gap even when yesterday's missing anchor
+    # temporarily puts the displayed streak at zero.
+    last_monday = monday - timedelta(weeks=1)
+    return (
+        days_so_far > 0
+        or sum(last_monday <= day < monday for day in satisfied) >= minimum
     )
 
 
@@ -895,6 +1030,12 @@ def normalize_spare_slot(data: UserData) -> tuple[int | None, tuple[int, ...]]:
 
     Retired slots must lose their completion history. Otherwise a later habit can
     reuse the same numeric slot and incorrectly inherit the deleted habit's streak.
+
+    Args:
+        data: User records to reconcile in place.
+
+    Returns:
+        The new spare slot, if any, and the retired slot numbers.
     """
     empty_slots = sorted(
         slot for slot, habit in data.habits.items() if not habit.configured
@@ -908,6 +1049,7 @@ def normalize_spare_slot(data: UserData) -> tuple[int | None, tuple[int, ...]]:
         data.completions.pop(spare_slot, None)
         data.not_required_days.pop(spare_slot, None)
         data.pending_reminders.pop(spare_slot, None)
+        data.habit_notices.pop(spare_slot, None)
         data.end_of_day_reminder_sent_days.pop(spare_slot, None)
         data.template_progress.pop(spare_slot, None)
     else:
@@ -922,6 +1064,7 @@ def normalize_spare_slot(data: UserData) -> tuple[int | None, tuple[int, ...]]:
         data.completions.pop(slot, None)
         data.not_required_days.pop(slot, None)
         data.pending_reminders.pop(slot, None)
+        data.habit_notices.pop(slot, None)
         data.end_of_day_reminder_sent_days.pop(slot, None)
         data.template_progress.pop(slot, None)
     return added_spare, retired

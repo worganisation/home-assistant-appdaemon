@@ -2,6 +2,73 @@
 
 <!-- version list -->
 
+## v0.45.1 (2026-12-30)
+
+### Bug Fixes
+
+- Retry rejected habit reminders and keep fallbacks playful
+  ([#389](https://github.com/worganisation/home-assistant-appdaemon/pull/389),
+  [`2e8b674`](https://github.com/worganisation/home-assistant-appdaemon/commit/2e8b674176e15d8639c709120f932fc885d62acc))
+
+
+## v0.45.0 (2026-12-30)
+
+### Features
+
+- Add contextual habit reminders and smart snoozes
+  ([#388](https://github.com/worganisation/home-assistant-appdaemon/pull/388),
+  [`832c830`](https://github.com/worganisation/home-assistant-appdaemon/commit/832c830c33aa488b47137368666524d0243a2c2d))
+
+
+## v0.44.1 (2026-12-30)
+
+### Bug Fixes
+
+- Restore Home Assistant version and Lovelace pull requests
+  ([#387](https://github.com/worganisation/home-assistant-appdaemon/pull/387),
+  [`73ce9b1`](https://github.com/worganisation/home-assistant-appdaemon/commit/73ce9b1338ee06002d577cbf6665048d6ef5dd6c))
+
+
+## v0.44.0 (2026-12-29)
+
+### Features
+
+- Generate original habit reminders with Qwen
+  ([#386](https://github.com/worganisation/home-assistant-appdaemon/pull/386),
+  [`68ca9bd`](https://github.com/worganisation/home-assistant-appdaemon/commit/68ca9bd87a28583f2d0a099d8c3eaecb004f6eeb))
+
+
+## v0.43.0 (2026-12-29)
+
+### Chores
+
+- Sync shared configuration from github-config-files 0.14.7
+  ([#377](https://github.com/worganisation/home-assistant-appdaemon/pull/377),
+  [`16a4b2d`](https://github.com/worganisation/home-assistant-appdaemon/commit/16a4b2d2a0a6e7824377a8846b16fafb97802253))
+
+- **deps**: Update astral-sh/setup-uv action to v10.4.2
+  ([#378](https://github.com/worganisation/home-assistant-appdaemon/pull/378),
+  [`3bb03ca`](https://github.com/worganisation/home-assistant-appdaemon/commit/3bb03ca7d5aef8b0972f96695342216497905711))
+
+- **deps**: Update dependency appdaemon to v4.6.0
+  ([#383](https://github.com/worganisation/home-assistant-appdaemon/pull/383),
+  [`fc4e2b2`](https://github.com/worganisation/home-assistant-appdaemon/commit/fc4e2b262c3e40eb492c3dd1598c041c26be1d87))
+
+### Features
+
+- Discover Zigbee plant probes and add per-pot moisture scales
+  ([#380](https://github.com/worganisation/home-assistant-appdaemon/pull/380),
+  [`731a85c`](https://github.com/worganisation/home-assistant-appdaemon/commit/731a85c427a7f1f6f4dc9e9fde737f4de00ba966))
+
+- Fall back to idle seeders during upload grace
+  ([#384](https://github.com/worganisation/home-assistant-appdaemon/pull/384),
+  [`7da8c4c`](https://github.com/worganisation/home-assistant-appdaemon/commit/7da8c4c390e0c3ef2c5db2c2550b8c005064448a))
+
+- Give habit reminders personality and flag streaks at risk
+  ([#385](https://github.com/worganisation/home-assistant-appdaemon/pull/385),
+  [`291455f`](https://github.com/worganisation/home-assistant-appdaemon/commit/291455fc3feca11d4e9497aa73b9307a4f2f3994))
+
+
 ## v0.42.2 (2026-12-02)
 
 ### Chores
