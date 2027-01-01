@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
 BYTES_PER_UNIT: Final = 1024
 SECONDS_PER_DAY: Final = 24 * 60 * 60
+QUERY_ATTEMPTS: Final = 3
+QUERY_RETRY_DELAY: Final = 30
 ACTION_PREFIX: Final = "DELETE_QBT_TORRENT_"
 TORRENT_HASH_PATTERN: Final = compile_regex(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
@@ -388,6 +390,7 @@ class QbittorrentStorageCleanup(Hass):
         )
         self._threshold_active = False
         self._post_delete_check_pending = False
+        self._query_retry_pending = False
 
         self.listen_state(self._storage_changed, self.storage_entity)
         if self.threshold_entity:
@@ -483,15 +486,50 @@ class QbittorrentStorageCleanup(Hass):
 
         self._threshold_active = True
 
-    def _offer_cleanup(self, usage: float) -> None:
-        """Find the highest ranked torrent and request or perform deletion."""
+    def _retry_query(self, kwargs: dict[str, int]) -> None:
+        """Retry seeder selection only while storage still needs cleanup.
+
+        Args:
+            kwargs: AppDaemon timer data containing the next attempt number.
+        """
+        self._query_retry_pending = False
+        if self._post_delete_check_pending:
+            return
+
+        usage = self._usage(self.get_state(self.storage_entity))
+        if usage is not None and usage >= self._current_threshold():
+            self._offer_cleanup(usage, attempt=kwargs["attempt"])
+
+    def _offer_cleanup(self, usage: float, *, attempt: int = 1) -> None:
+        """Find the highest ranked torrent and request or perform deletion.
+
+        Args:
+            usage: Current scratch storage usage as a percentage.
+            attempt: One-based attempt to query eligible seeders.
+        """
+        if self._query_retry_pending:
+            return
+
         try:
             ranked = self.client.ranked_seeders()
         except (QbittorrentError, OSError, sqlite3.Error) as error:
-            self.error("Unable to rank qBittorrent seeders: %s", error)
+            self.error(
+                "Unable to rank qBittorrent seeders (attempt %d/%d): %s",
+                attempt,
+                QUERY_ATTEMPTS,
+                error,
+            )
+            if attempt < QUERY_ATTEMPTS:
+                self.run_in(self._retry_query, QUERY_RETRY_DELAY, attempt=attempt + 1)
+                self._query_retry_pending = True
+                return
+
             self._notify(
                 title="qBittorrent cleanup unavailable",
-                message=f"Storage is at {usage:.1f}%, but qBittorrent could not be queried.",
+                message=(
+                    f"Storage is at {usage:.1f}%. qBittorrent could not be queried "
+                    f"after {attempt} attempts."
+                ),
                 icon="mdi:harddisk-alert",
             )
             return
