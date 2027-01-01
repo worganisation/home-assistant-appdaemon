@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.46.1 (2027-01-01)
+
+### Bug Fixes
+
+- Dismiss matching reminders when a habit is completed
+  ([#390](https://github.com/worganisation/home-assistant-appdaemon/pull/390),
+  [`d1074c2`](https://github.com/worganisation/home-assistant-appdaemon/commit/d1074c228b6aca417f12068fa19a217b912f9bc0))
+
+
 ## v0.46.0 (2026-12-31)
 
 ### Features
