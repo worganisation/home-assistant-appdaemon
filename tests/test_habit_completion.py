@@ -31,7 +31,9 @@ class CompletionTest(unittest.TestCase):
         self.config = HabitConfig(slot=1, name="Example")
         self.data = UserData(habits={1: self.config, 2: HabitConfig(slot=2)})
         tracker.store = Mock(data=SimpleNamespace(users={"example": self.data}))
+        tracker.reminders_enabled = True
         tracker.reminders = Mock()
+        tracker._clear_notification = Mock()
         tracker._seed_next_reminder = Mock()
         tracker._schedule_end_of_day_reminder = Mock()
         tracker._publish_next_reminder = Mock()
@@ -130,6 +132,10 @@ class CompletionTest(unittest.TestCase):
             1,
             "2026-01-01",
             1,
+        )
+        self.tracker._clear_notification.assert_called_once_with(
+            "example",
+            "example_habit_1_reminder",
         )
 
         self.command("switch.example_habit_1_state", "OFF")

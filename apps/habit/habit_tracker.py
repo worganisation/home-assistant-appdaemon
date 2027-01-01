@@ -880,7 +880,7 @@ class HabitTracker(hass.Hass):
         *,
         evaluated_day: str | None = None,
     ) -> None:
-        """Record today's count and reconcile timers, ignoring stale template results.
+        """Record today's count and dismiss the reminder when the habit becomes complete.
 
         Args:
             user: Habit owner.
@@ -895,22 +895,24 @@ class HabitTracker(hass.Hass):
 
             self.log("Habit template completed %s slot %s", user, slot)
 
-        values = self.store.data.users[user].completions.setdefault(slot, {})
-        if count:
-            values[day] = count
-        else:
-            values.pop(day, None)
         data = self.store.data.users[user]
         config = data.habits[slot]
+        values = data.completions.setdefault(slot, {})
+        newly_complete = count > 0 and not values.get(day)
+
         if count:
-            self._discard_notice(user, slot)
+            values[day] = count
+            data.habit_notices.pop(slot, None)
             self._clear_pending(user, slot)
             self.reminders.cancel_end_of_day(user, slot)
-        elif config.configured and self._is_required_today(user, slot):
-            self._seed_next_reminder(user, config, force=True)
-            self._schedule_end_of_day_reminder(user, config)
         else:
-            self.reminders.cancel_end_of_day(user, slot)
+            values.pop(day, None)
+            if config.configured and self._is_required_today(user, slot):
+                self._seed_next_reminder(user, config, force=True)
+                self._schedule_end_of_day_reminder(user, config)
+            else:
+                self.reminders.cancel_end_of_day(user, slot)
+
         if config.completion_mode.is_event_driven:
             self.templates.cancel_duration(user, slot)
             progress = self._template_progress(user, slot, day)
@@ -920,10 +922,14 @@ class HabitTracker(hass.Hass):
                 # A manual un-tick must not be instantly undone by a template
                 # that is still truthy, so stop evaluating this slot for today.
                 progress.suppressed_day = day
+
         self.store.append_completion_log(user, slot, day, count)
         self.store.save()
         self._publish_habit_state(user, slot)
         self._publish_next_reminder(user, slot)
+
+        if newly_complete and self.reminders_enabled and config.configured:
+            self._clear_notification(user, _habit_notification_id(user, slot))
 
     def _publish_habit_state(self, user: str, slot: int) -> None:
         if self.mqtt is None:
@@ -2349,7 +2355,7 @@ class HabitTracker(hass.Hass):
                     **expiry,
                     "title": title,
                     "message": message,
-                    "notification_id": f"{user}_habit_{slot}_reminder",
+                    "notification_id": _habit_notification_id(user, slot),
                     "mobile_notification_icon": "mdi:checkbox-marked-circle-outline",
                     "url": settings["dashboard_url"],
                     "actions": json.dumps(actions),
@@ -2383,7 +2389,7 @@ class HabitTracker(hass.Hass):
             NoticeMode.MORE,
             NoticeMode.CONFIRM,
         }:
-            self._clear_notification(user, f"{user}_habit_{slot}_reminder")
+            self._clear_notification(user, _habit_notification_id(user, slot))
 
     def _final_replaces_snooze(self, user: str, config: HabitConfig) -> bool:
         """Give the opt-in final check priority over a delayed snooze.
@@ -2597,7 +2603,7 @@ class HabitTracker(hass.Hass):
             self._show_habit_menu(user, config, notice, NoticeMode.CONFIRM)
         elif choice == "delay":
             self._schedule_snooze(user, config, notice, now + SNOOZE)
-            self._clear_notification(user, f"{user}_habit_{slot}_reminder")
+            self._clear_notification(user, _habit_notification_id(user, slot))
         else:
             self._pause_habit(user, slot, notice, wait=choice == "wait")
 
@@ -2623,7 +2629,8 @@ class HabitTracker(hass.Hass):
             self.reminders.cancel_end_of_day(user, slot)
 
         self.store.save()
-        self._clear_notification(user, f"{user}_habit_{slot}_reminder")
+        self._clear_notification(user, _habit_notification_id(user, slot))
+
         if wait:
             self._resume_waiting(user)
 
@@ -3861,17 +3868,28 @@ class HabitTracker(hass.Hass):
                 return
 
     def _clear_notification(self, user: str, notification_id: str) -> None:
-        user_config = self._user_config(user)
-        with suppress(Exception):
-            self.call_service(
+        """Ask the owner's notification script to dismiss one tag.
+
+        Args:
+            user: Notification recipient.
+            notification_id: Tag shared by the original notification and its updates.
+        """
+        try:
+            result = self.call_service(
                 "script/turn_on",
-                entity_id=user_config["notify_script"],
+                entity_id=self._user_config(user)["notify_script"],
                 variables={
                     "message": "clear_notification",
                     "clear_notification": True,
                     "notification_id": notification_id,
                 },
             )
+        except Exception as error:
+            self.error("Failed to clear notification %s: %s", notification_id, error)
+            return
+
+        if _service_result(result) is None:
+            self.error("Notification dismissal unconfirmed for %s", notification_id)
 
     def _midnight_rollover(self, kwargs: dict[str, object]) -> None:
         """Expire today's phone choices and start a new local reminder day.
@@ -4051,6 +4069,19 @@ class HabitTracker(hass.Hass):
         if not isinstance(configs, dict) or not isinstance(configs.get(user), dict):
             raise TypeError(f"missing user_config for {user}")
         return cast("dict[str, Any]", configs[user])
+
+
+def _habit_notification_id(user: str, slot: int) -> str:
+    """Build the tag used to send, update and dismiss a habit reminder.
+
+    Args:
+        user: Habit owner.
+        slot: Stable habit number.
+
+    Returns:
+        The notification ID shared by every reminder for this habit.
+    """
+    return f"{user}_habit_{slot}_reminder"
 
 
 def _mqtt_bool(payload: str) -> bool:
