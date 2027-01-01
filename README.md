@@ -29,6 +29,8 @@ Currently uploading torrents are protected. Upload activity of at least 1 MiB wi
 
 `input_boolean.qbittorrent_storage_cleanup_auto_mode` enables unattended deletion only when explicitly on. Otherwise, the app sends a notification offering deletion of the selected torrent and its files. Confirmation always refers to that exact torrent. Eligibility, recent activity, trackers, storage usage and automatic mode are rechecked before the delete request.
 
+If the initial seeder lookup fails, the app retries twice at 30-second intervals while storage still meets the threshold. It sends the “qBittorrent cleanup unavailable” alert only if all three attempts fail. These retries never repeat a deletion request.
+
 After a deletion, the app waits 90 seconds for the storage sensor to refresh, attempts to restart errored torrents, and considers another candidate if usage still meets the threshold. While storage remains high, the five-minute sampling callback retries cleanup, including when all torrents are protected or an API query fails. Unknown storage usage prevents deletion.
 
 Add these values to `/homeassistant/secrets.yaml`, which is shared with AppDaemon:
