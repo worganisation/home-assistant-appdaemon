@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.46.2 (2027-01-01)
+
+### Bug Fixes
+
+- **qbittorrent**: Retry seeder lookups before alerting on cleanup failure
+  ([#391](https://github.com/worganisation/home-assistant-appdaemon/pull/391),
+  [`df1d44d`](https://github.com/worganisation/home-assistant-appdaemon/commit/df1d44d9d68cb43d5a9948831e3f2e5b760dcf8e))
+
+
 ## v0.46.1 (2027-01-01)
 
 ### Bug Fixes
